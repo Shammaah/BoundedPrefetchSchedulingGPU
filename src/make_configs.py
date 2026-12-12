@@ -1,4 +1,4 @@
-"""Writes one experiment per line (model mode res budget) for SLURM job arrays.
+"""Writes one experiment per line (model mode res budget [link]) for SLURM job arrays.
 python src/make_configs.py               # 24 GB GPU: budgets 24 16 12 8
 python src/make_configs.py --gpu-gb 16   # 16 GB GPU: drops budgets above 16"""
 import argparse, itertools, os
@@ -24,6 +24,14 @@ with open(f"{ROOT}/configs/planned.txt", "w") as f:
             f.write(f"{m} {mode} {r} {b}\n")
         for b in BUDGETS:                       # adaptive across resolutions in one process (re-planning)
             f.write(f"{m} adaptive mix {b}\n")
-for fn in ("baselines", "planned"):
+# PCIe sensitivity: middle resolution, every budget, slower emulated links and pageable copies (5th field = link).
+# planned is re-planned for the slower link (--bw-scale); adaptive starts from the nominal-link plan and must learn it.
+MID = {"sdxl": 1024, "flux": 768}
+with open(f"{ROOT}/configs/pcie.txt", "w") as f:
+    for m in RES:
+        for mode, link, b in itertools.product(["planned", "planned_fill", "adaptive", "depth_2"],
+                                               ["0.5", "0.25", "pageable"], BUDGETS):
+            f.write(f"{m} {mode} {MID[m]} {b} {link}\n")
+for fn in ("baselines", "planned", "pcie"):
     n = sum(1 for _ in open(f"{ROOT}/configs/{fn}.txt"))
     print(f"configs/{fn}.txt: {n} lines -> sbatch --array=0-{n - 1}%4 ...")

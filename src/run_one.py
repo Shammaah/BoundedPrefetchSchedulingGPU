@@ -5,6 +5,8 @@ modes: resident | model | sequential | group_block_<N> | group_block_stream | gr
        adaptive (needs a multi-resolution --plan): re-plans per resolution, adapts depth online from CUDA events
        depth_<K> (our executor, fixed depth K, no residency: ablation)
 res: an integer, or "mix" = cycle the prompts through the model's resolutions in one process (re-planning test)
+--link 0.5 / 0.25: emulate a PCIe link that fast relative to the measured one (our executor modes only, needs --pcie);
+--link pageable: the plan was made with --host-gb 0 (pageable copies); recorded as the link label.
 python src/run_one.py sdxl planned 1024 16 --plan plans/sdxl_1024_16.json --out $RESULTS/runs.jsonl
 python src/run_one.py sdxl adaptive mix 12 --plan plans/sdxl_multi_12.json --out $RESULTS/runs.jsonl"""
 import argparse, json, os, statistics, time, traceback
@@ -21,11 +23,13 @@ ap.add_argument("--profile", action="store_true", help="wrap measured prompts in
 ap.add_argument("--adapt-steps", type=int, default=3, help="adaptive: denoiser steps measured after each re-plan")
 ap.add_argument("--host-gb", type=float, default=48, help="pinned host-memory budget (checked, recorded)")
 ap.add_argument("--no-count", action="store_true", help="skip the extra H2D byte-counting pass")
+ap.add_argument("--link", default="1.0", help="PCIe link: scale vs measured (1.0, 0.5, 0.25) or 'pageable'")
+ap.add_argument("--pcie", help="pcie.json from pcie_bench.py (needed for --link < 1)")
 a = ap.parse_args()
 res_list = MODELS[a.model]["res"] if a.res == "mix" else [int(a.res)]
 a.res = a.res if a.res == "mix" else int(a.res)
 
-rec = dict(model=a.model, mode=a.mode, res=a.res, budget_gb=a.budget_gb, host_budget_gb=a.host_gb, n=a.n, gpu=torch.cuda.get_device_name(0),
+rec = dict(model=a.model, mode=a.mode, res=a.res, budget_gb=a.budget_gb, host_budget_gb=a.host_gb, link=a.link, n=a.n, gpu=torch.cuda.get_device_name(0),
            job=os.environ.get("SLURM_JOB_ID"), torch=torch.__version__)
 prompts = [json.loads(l)["prompt"] for l in open(a.prompts)][: a.n]
 try:
@@ -40,10 +44,18 @@ try:
             if a.mode == "adaptive" and not plan.get("multi"):
                 raise SystemExit("adaptive needs a multi-resolution plan (planner.py --inventory <one per res>)")
         else:   # fixed-depth ablation: no resident groups, window effectively unlimited
-            plan = dict(resident=[], window_bytes=10 ** 15, pin=True, max_depth=int(a.mode.split("_")[1]))
-        runner = PhasedRunner(pipe, a.model, plan, group_mb=a.group_mb, adapt_steps=a.adapt_steps)
+            plan = dict(resident=[], window_bytes=10 ** 15, pin=a.link != "pageable", max_depth=int(a.mode.split("_")[1]))
+        link = None
+        if a.link not in ("1.0", "1", "pageable"):
+            if not a.pcie:
+                raise SystemExit("--link < 1 needs --pcie")
+            pc = json.load(open(a.pcie))
+            link = dict(scale=float(a.link), bw_GBps=pc["pinned_busy" if plan.get("pin", True) else "pageable_busy"]["bw_GBps"])
+        runner = PhasedRunner(pipe, a.model, plan, group_mb=a.group_mb, adapt_steps=a.adapt_steps, link=link)
         gen = lambda p, s, r: runner(p, r, s)
     else:
+        if a.link not in ("1.0", "1"):
+            raise SystemExit("--link only applies to our executor modes (planned*, adaptive, depth_K)")
         apply_baseline(pipe, a.mode)
         def gen(p, s, r):
             with torch.no_grad():
@@ -68,6 +80,13 @@ try:
         keys = [k for k in phases[0] if all(isinstance(ph.get(k), (int, float)) for ph in phases)]
         rec["phases_median"] = {k: statistics.median(ph[k] for ph in phases) for k in keys}
         rec["phases_last"] = {k: v for k, v in phases[-1].items() if k.startswith("adapt_")}
+    if a.mode in ("planned", "planned_fill", "adaptive"):   # planner predictions vs measurement (per denoiser step)
+        p = runner.plan
+        rec["predicted_step_ms"] = p.get("predicted_step_ms_fill" if a.mode == "planned_fill" else "predicted_step_ms")
+        rec["compute_step_ms"] = p.get("compute_step_ms")
+        rec["planned_link_bw_GBps"] = p.get("link", {}).get("bw_GBps")
+    if phases and phases[0] and "den_s" in phases[0]:
+        rec["den_step_ms"] = statistics.median(ph["den_s"] for ph in phases) * 1e3 / MODELS[a.model]["steps"]
     # pinned host memory: our executors' own accounting, else the pinned allocator's peak (Diffusers baselines)
     pinned = rec.get("phases_median", {}).get("pinned_gb", rec.get("pinned_alloc_peak_gb"))
     if pinned is not None:

@@ -133,6 +133,37 @@ def gpu_stats():
             "peak_reserved_gb": torch.cuda.max_memory_reserved() / GB}
 
 
+_CYCLES_PER_MS = None
+
+
+def gpu_cycles_per_ms():
+    """Calibrate torch.cuda._sleep (busy-wait in GPU clock cycles) once per process."""
+    global _CYCLES_PER_MS
+    if _CYCLES_PER_MS is None:
+        n = 50_000_000
+        s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        torch.cuda._sleep(n // 10)                      # warm-up
+        s.record(); torch.cuda._sleep(n); e.record(); torch.cuda.synchronize()
+        _CYCLES_PER_MS = n / s.elapsed_time(e)
+    return _CYCLES_PER_MS
+
+
+class SlowLink:
+    """Emulates a PCIe link `scale` times as fast as the measured one (scale < 1), for the PCIe sensitivity
+    experiment: after each group copy, the copy stream busy-waits bytes / bw * (1/scale - 1) ms before the
+    group's ready event, so the copy stream (and everything waiting on it) sees the slower bandwidth.
+    Compute streams are not touched. Only our executor's copies are slowed (Diffusers baselines are not)."""
+
+    def __init__(self, scale, bw_GBps):
+        self.scale, self.bw = scale, bw_GBps
+        self.cyc = gpu_cycles_per_ms()
+
+    def delay(self, nbytes):
+        extra_ms = nbytes / (self.bw * GB) * 1e3 * (1 / self.scale - 1)
+        if extra_ms > 0:
+            torch.cuda._sleep(int(extra_ms * self.cyc))
+
+
 # ---------------------------------------------------------------- bounded prefetch executor
 class PrefetchExecutor:
     """Streams groups of a module CPU(pinned) -> GPU on a side CUDA stream.
@@ -150,8 +181,10 @@ class PrefetchExecutor:
     """
 
     def __init__(self, module, groups, window_bytes, resident=(), min_group_bytes=4 * MB,
-                 pin=True, max_depth=None, timing=False, assume_order=False, lookahead=None, order=None):
+                 pin=True, max_depth=None, timing=False, assume_order=False, lookahead=None, order=None,
+                 slow_link=None):
         self.window, self.max_depth, self.timing, self.pin = window_bytes, max_depth, timing, pin
+        self.slow_link = slow_link
         self.lookahead = lookahead
         self.measure, self.on_forward, self.samples = False, None, []   # samples: (kind, name, start, end)
         self.copy_stream = torch.cuda.Stream()
@@ -237,6 +270,8 @@ class PrefetchExecutor:
             s = self._mark(self.copy_stream) if self.measure and self.traced else None
             for t, c in zip(g["tensors"], g["cpu"]):
                 t.data = c.to(DEV, non_blocking=self.pin)
+            if self.slow_link is not None:
+                self.slow_link.delay(g["bytes"])
             g["event"] = torch.cuda.Event(enable_timing=s is not None)
             g["event"].record(self.copy_stream)
             if s is not None:
@@ -362,8 +397,10 @@ class PhasedRunner:
     or a multi-resolution plan from planner.py (several inventories): then the runner re-plans for each
     resolution and adapts the lookahead online (adaptive.py)."""
 
-    def __init__(self, pipe, model, plan, group_mb=256, te_window_bytes=2 * GB, adapt_steps=3):
+    def __init__(self, pipe, model, plan, group_mb=256, te_window_bytes=2 * GB, adapt_steps=3, link=None):
+        """link = dict(scale, bw_GBps) emulates a slower PCIe link for all executor copies (SlowLink)."""
         self.pipe, self.model, self.plan, self.group_mb = pipe, model, plan, group_mb
+        self.slow_link = SlowLink(link["scale"], link["bw_GBps"]) if link and link["scale"] < 1 else None
         self.te_window = te_window_bytes
         force_cuda_execution_device(pipe)
         self.den = denoiser(pipe)
@@ -383,7 +420,8 @@ class PhasedRunner:
         tes = text_encoders(p)
         if self.te_ex is None:  # built once; weights stay pinned on CPU between prompts
             self.te_ex = [PrefetchExecutor(te, split_groups(te, self.group_mb * MB), self.te_window,
-                                           pin=self.plan.get("pin", True), assume_order=True) for te in tes]
+                                           pin=self.plan.get("pin", True), assume_order=True,
+                                           slow_link=self.slow_link) for te in tes]
         exs = self.te_ex
         h0 = sum(ex.stats["h2d_bytes"] for ex in exs)
         with torch.no_grad():
@@ -406,7 +444,8 @@ class PhasedRunner:
                                        resident=set(self.plan.get("resident", [])),
                                        pin=self.plan.get("pin", True), max_depth=self.plan.get("max_depth"),
                                        timing=self.plan.get("timing", False),
-                                       lookahead=self.plan.get("lookahead") or None, order=self.plan.get("order"))
+                                       lookahead=self.plan.get("lookahead") or None, order=self.plan.get("order"),
+                                       slow_link=self.slow_link)
 
     def _ensure_den(self, res):
         ad = self.adapter

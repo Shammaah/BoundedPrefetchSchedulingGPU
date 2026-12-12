@@ -7,7 +7,7 @@ H2D counting pass and model loading are excluded. Numbers are per image (divided
 
 python src/overlap.py $RESULTS/traces/flux_planned_1024_16.nsys-rep --out $RESULTS/overlap.jsonl
 (the trace name model_mode_res_budget is parsed into the record; .sqlite is exported next to it if missing)"""
-import argparse, json, os, sqlite3, subprocess, sys
+import argparse, json, os, re, sqlite3, subprocess, sys
 
 HTOD = 1   # ENUM_CUDA_MEMCPY_OPER: 1 = host to device
 
@@ -96,9 +96,10 @@ if __name__ == "__main__":
     a = ap.parse_args()
     for p in a.traces:
         rec = analyse(p)
-        parts = os.path.basename(p).split(".")[0].split("_")
-        if len(parts) >= 4:   # model_mode..._res_budget (mode may contain "_")
-            rec.update(model=parts[0], mode="_".join(parts[1:-2]), res=parts[-2], budget_gb=float(parts[-1]))
+        name = re.sub(r"\.(nsys-rep|sqlite)$", "", os.path.basename(p))
+        mt = re.match(r"^([^_]+)_(.+)_([^_]+)_([0-9.]+)(?:_L(.+))?$", name)   # model_mode_res_budget[_Llink]
+        if mt:
+            rec.update(model=mt[1], mode=mt[2], res=mt[3], budget_gb=float(mt[4]), link=mt[5] or "1.0")
         rec["trace"] = p
         print(json.dumps(rec))
         if a.out:

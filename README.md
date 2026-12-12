@@ -25,10 +25,12 @@ Hardware target: one NVIDIA GPU with 16–24 GB VRAM and 64 GB host RAM.
 | `src/planner.py` | The bounded prefetch planner (deliverable 2). Works on CPU. Chooses the resident set, then the smallest prefetch depth per position that hides each transfer (from measured block ms and PCIe cost). Several inventories give one multi-resolution plan. |
 | `src/adaptive.py` | Runtime adaptation for `adaptive` mode: re-plans when the resolution changes (keeps the resident set unless moving weights pays off), and corrects block and transfer times with an EMA of CUDA-event timings to re-choose the depths. |
 | `src/run_one.py` | Runs one experiment = model, mode, resolution, VRAM budget, and appends a JSON line. Records an OOM as a result. |
-| `src/make_configs.py` | Writes the experiment grids `configs/baselines.txt` (216 runs) and `configs/planned.txt` (152 runs). `--gpu-gb 16` drops the 24 GB budget. |
+| `src/make_configs.py` | Writes the experiment grids `configs/baselines.txt` (216 runs) and `configs/planned.txt` (152 runs) and `configs/pcie.txt` (96 runs). `--gpu-gb 16` drops the 24 GB budget. |
 | `src/compare_images.py` | Correctness check: compares same-seed images with the reference run. |
 | `src/gen_geneval.py` | Generates GenEval images in its folder layout, split into shards that can resume. |
 | `src/overlap.py` | Reads an nsys trace (measured prompts only) and computes H2D bytes, copy/compute overlap % and exposed transfer time per image. Run by `04_profile.sbatch`. |
+| `src/check_correctness.py` | Compares every run's images with the reference for its model and resolution (resident, else model offload) and writes `correctness.csv`. |
+| `tests/test_planner.py` | CPU unit tests: VRAM budget arithmetic, infeasible budgets, pageable fallback, lookahead, multi-resolution fit, adapter, overlap math. |
 | `src/collect.py` | Turns the results into CSV tables, latency vs budget plots, an OOM grid, and `transfer_memory_overlap.csv` (H2D bytes, pinned memory vs host budget, overlap). |
 | `slurm/*.sbatch` | The jobs below, written to the Almesbar HPC SLURM guide: `#!/bin/bash`, `--partition=prod`, `--nodes=1 --ntasks=1`, `--gres=gpu:1`, `--mem=64G`, separate `.out`/`.err` files with `%j` or `%A_%a`, `module purge` then `module load miniconda/3`. Your `--account` and any partition change come from `config.sh` (`SBATCH_ACCOUNT`, `SBATCH_PARTITION` override the `#SBATCH` lines), so the files need no edits. |
 | `docs/prefetch-offload-plan.md` | The project plan these scripts implement. |
@@ -60,6 +62,8 @@ N=$(wc -l < configs/baselines.txt); sbatch --array=0-$((N-1))%4 --export=ALL,CON
 # 5. planner (planned), its fill-the-window ablation (planned_fill), adaptive (per resolution and "mix" =
 #    all resolutions in one process), fixed-depth ablations (needs steps 2 and 3 done; plans are made inside the job)
 N=$(wc -l < configs/planned.txt);   sbatch --array=0-$((N-1))%4 --export=ALL,CONFIG=configs/planned.txt   slurm/03_grid.sbatch
+# 5b. PCIe sensitivity: links emulated at 0.5x / 0.25x of the measured one, plus pageable copies (5th config field)
+N=$(wc -l < configs/pcie.txt);      sbatch --array=0-$((N-1))%4 --export=ALL,CONFIG=configs/pcie.txt      slurm/03_grid.sbatch
 
 # 6. timeline traces + copy/compute overlap -> $RESULTS/overlap.jsonl (nsys; needs step 5 for planned modes)
 sbatch --export=ALL,CFG="flux group_block_stream 1024 16" slurm/04_profile.sbatch
@@ -67,8 +71,11 @@ sbatch --export=ALL,CFG="flux planned 1024 16"            slurm/04_profile.sbatc
 #    or overlap for a whole grid (one trace per line):
 N=$(wc -l < configs/baselines.txt); sbatch --array=0-$((N-1))%4 --export=ALL,CONFIG=configs/baselines.txt slurm/04_profile.sbatch
 
-# 7. correctness: same-seed images vs the reference run (on the login node, CPU only)
-python src/compare_images.py $RESULTS/images/sdxl_resident_1024_24 $RESULTS/images/sdxl_planned_1024_12
+# 7. correctness (login node, CPU only): every run's same-seed images vs its reference -> correctness.csv,
+#    and the planner/adapter/overlap unit tests
+python src/check_correctness.py $RESULTS/images --out $RESULTS/correctness.csv
+python -m unittest discover -s tests -v
+#    (one pair by hand: python src/compare_images.py $RESULTS/images/sdxl_resident_1024_24 $RESULTS/images/sdxl_planned_1024_12)
 
 # 8. GenEval quality: generate, then score (run eval after all 10 gen shards finish)
 sbatch --export=ALL,CFG="sdxl resident 1024 0"  slurm/05_geneval_gen.sbatch
@@ -76,7 +83,7 @@ sbatch --export=ALL,CFG="sdxl planned 1024 12"  slurm/05_geneval_gen.sbatch
 sbatch --export=ALL,RUN=sdxl_resident_1024_0    slurm/06_geneval_eval.sbatch
 sbatch --export=ALL,RUN=sdxl_planned_1024_12    slurm/06_geneval_eval.sbatch
 
-# 9. tables and plots
+# 9. tables, plots and summary.md (budget compliance, prediction error, PCIe, when offload dominates, correctness)
 python src/collect.py $RESULTS/runs.jsonl --outdir $RESULTS/report
 ```
 
@@ -124,10 +131,13 @@ The guide's general advice (bf16, PyTorch SDPA attention, one fixed precision) s
 - **Deliverable 2** (planner): `plans/*.json`, plus the `planned` vs `planned_fill` vs `adaptive` vs `depth_K` vs `group_*` rows. `adaptive mix` rows record `latency_s_median_by_res` and the re-plan counters (`phases_last.adapt_*`).
 - **Deliverable 3** (resolution and PCIe sensitivity, traces):
   - The resolution sweep is already in the grid.
-  - For PCIe, compare pinned vs pageable (`planner.py --host-gb 0` forces pageable copies), and plan with `--bw-scale 0.5 / 0.25`.
-  - If the cluster has nodes on different PCIe generations, rerun on them with `--constraint`.
-  - The timelines are the `traces/*.nsys-rep` files; open them in Nsight Systems.
-- **Deliverable 4** (correctness + when offload dominates): `compare_images.py`, GenEval summaries, and inventory `step_bytes_gb / bandwidth` vs `step_compute_ms`.
+  - PCIe: `configs/pcie.txt` (step 5b) runs our executor modes on links emulated at 0.5x and 0.25x of the measured one (`run_one.py --link`; the copy stream busy-waits so each copy takes bytes / slower bandwidth) and with pageable copies. `planned` is re-planned for the slower link; `adaptive` starts from the nominal plan and must learn it online. Results: `report/pcie_latency.csv`, `report/pcie_<model>.png`. Diffusers baselines cannot be slowed this way; for a real second link, rerun on nodes of another PCIe generation with `--constraint`.
+  - The timelines are the `traces/*.nsys-rep` files; open them in Nsight Systems. Overlap numbers: `overlap.jsonl`, merged into `report/transfer_memory_overlap.csv`.
+- **Deliverable 4** (correctness + when offload dominates):
+  - `correctness.csv` (every run vs its resident / model-offload reference), the unit tests in `tests/`, GenEval summaries.
+  - `report/budget_compliance.csv`: peak reserved GPU memory vs VRAM budget, pinned memory vs host budget, any OOM in a planned mode (a planner bug).
+  - `report/prediction.csv`: planner-predicted vs measured step time.
+  - `report/offload_dominance.csv/.png`: R = transfer time (H2D bytes / link) / denoiser compute time, against the slowdown vs resident. R >= 1 is transfer-bound (offload dominates, no schedule can hide it); R < 1 with a large slowdown is schedule-bound (hideable but not hidden). `summary.md` lists where each model becomes transfer-bound.
 
 ## Notes and known risks
 
@@ -137,4 +147,4 @@ The guide's general advice (bf16, PyTorch SDPA attention, one fixed precision) s
 - FLUX + pinned memory: about 34 GB is pinned. On a 64 GB node keep `--mem=64G` and the planner's `--host-gb 48`. If the job is OOM-killed on the host, lower the host budget (`--export=ALL,CONFIG=...,HOST_GB=32` on the 03_grid submit) so the planner switches to pageable copies.
 - GenEval needs mmdet 2.x with an old mmcv. If `setup_env.sh` fails there, follow GenEval's README. A container (Apptainer) from their `environment.yml` is the fallback.
 - Time estimates per image on a 24 GB card: SDXL resident takes a few seconds, sequential offload takes minutes. The `02:00:00` limit on the grid is set for the slow baselines with 10 prompts. Lower `--n` if jobs time out.
-- Not done yet: the planner's adaptive online re-timing (an EMA of measured times). The plan is made per resolution from the inventory, which covers "re-plan when resolution changes". Add the EMA in `PrefetchExecutor` if you want the online part.
+- The planner budgets the denoiser phase. The text-encoder window (2 GB) and the VAE (moved whole) are measured per phase but not planned; at the highest resolutions and smallest budgets, VAE decode can be what runs out of memory.
