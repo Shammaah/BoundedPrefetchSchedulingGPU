@@ -16,6 +16,8 @@
 source slurm/_env.sh
 [ -n "$CFG" ] || { echo 'ERROR: pass --export=ALL,CFG="sdxl resident 1024 0"'; exit 1; }
 read M MODE R B <<< "$CFG"
-EXTRA=""; [ "$MODE" = planned ] && EXTRA="--plan $RESULTS/plans/${M}_${R}_${B}.json"
+EXTRA=""
+case $MODE in planned|planned_fill) EXTRA="--plan $RESULTS/plans/${M}_${R}_${B}.json";;
+                adaptive) EXTRA="--plan $RESULTS/plans/${M}_multi_${B}.json";; esac
 python src/gen_geneval.py $M $MODE $R $B $EXTRA --meta $GENEVAL_DIR/prompts/evaluation_metadata.jsonl \
   --samples ${SAMPLES:-4} --shard $SLURM_ARRAY_TASK_ID --nshards 10 --outdir $RESULTS/geneval/${M}_${MODE}_${R}_${B}

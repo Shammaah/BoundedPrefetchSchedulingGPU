@@ -22,12 +22,14 @@ Hardware target: one NVIDIA GPU with 16–24 GB VRAM and 64 GB host RAM.
 | `src/prepare_prompts.py` | Picks a fixed set of 200 DiffusionDB prompts and saves it with its hash. |
 | `src/pcie_bench.py` | Measures the PCIe bandwidth/latency curve, pinned vs pageable, idle vs busy. |
 | `src/inventory.py` | Records bytes, GPU ms and workspace for each group, and the peak and time of each phase (deliverable 1). |
-| `src/planner.py` | The bounded prefetch planner (deliverable 2). Works on CPU. |
+| `src/planner.py` | The bounded prefetch planner (deliverable 2). Works on CPU. Chooses the resident set, then the smallest prefetch depth per position that hides each transfer (from measured block ms and PCIe cost). Several inventories give one multi-resolution plan. |
+| `src/adaptive.py` | Runtime adaptation for `adaptive` mode: re-plans when the resolution changes (keeps the resident set unless moving weights pays off), and corrects block and transfer times with an EMA of CUDA-event timings to re-choose the depths. |
 | `src/run_one.py` | Runs one experiment = model, mode, resolution, VRAM budget, and appends a JSON line. Records an OOM as a result. |
-| `src/make_configs.py` | Writes the experiment grids `configs/baselines.txt` (216 runs) and `configs/planned.txt` (96 runs). `--gpu-gb 16` drops the 24 GB budget. |
+| `src/make_configs.py` | Writes the experiment grids `configs/baselines.txt` (216 runs) and `configs/planned.txt` (152 runs). `--gpu-gb 16` drops the 24 GB budget. |
 | `src/compare_images.py` | Correctness check: compares same-seed images with the reference run. |
 | `src/gen_geneval.py` | Generates GenEval images in its folder layout, split into shards that can resume. |
-| `src/collect.py` | Turns the results into CSV tables, latency vs budget plots, and an OOM grid. |
+| `src/overlap.py` | Reads an nsys trace (measured prompts only) and computes H2D bytes, copy/compute overlap % and exposed transfer time per image. Run by `04_profile.sbatch`. |
+| `src/collect.py` | Turns the results into CSV tables, latency vs budget plots, an OOM grid, and `transfer_memory_overlap.csv` (H2D bytes, pinned memory vs host budget, overlap). |
 | `slurm/*.sbatch` | The jobs below, written to the Almesbar HPC SLURM guide: `#!/bin/bash`, `--partition=prod`, `--nodes=1 --ntasks=1`, `--gres=gpu:1`, `--mem=64G`, separate `.out`/`.err` files with `%j` or `%A_%a`, `module purge` then `module load miniconda/3`. Your `--account` and any partition change come from `config.sh` (`SBATCH_ACCOUNT`, `SBATCH_PARTITION` override the `#SBATCH` lines), so the files need no edits. |
 | `docs/prefetch-offload-plan.md` | The project plan these scripts implement. |
 
@@ -55,12 +57,15 @@ sbatch slurm/02_inventory.sbatch     # 3. memory inventory, 6 array tasks -> $RE
 
 # 4. baselines grid (MVP). %4 = at most 4 jobs at once. The array size follows the config file.
 N=$(wc -l < configs/baselines.txt); sbatch --array=0-$((N-1))%4 --export=ALL,CONFIG=configs/baselines.txt slurm/03_grid.sbatch
-# 5. planner + fixed-depth ablations (needs steps 2 and 3 done; plans are made inside the job)
+# 5. planner (planned), its fill-the-window ablation (planned_fill), adaptive (per resolution and "mix" =
+#    all resolutions in one process), fixed-depth ablations (needs steps 2 and 3 done; plans are made inside the job)
 N=$(wc -l < configs/planned.txt);   sbatch --array=0-$((N-1))%4 --export=ALL,CONFIG=configs/planned.txt   slurm/03_grid.sbatch
 
-# 6. timeline traces for a few chosen configs (nsys; needs step 5 for "planned")
+# 6. timeline traces + copy/compute overlap -> $RESULTS/overlap.jsonl (nsys; needs step 5 for planned modes)
 sbatch --export=ALL,CFG="flux group_block_stream 1024 16" slurm/04_profile.sbatch
 sbatch --export=ALL,CFG="flux planned 1024 16"            slurm/04_profile.sbatch
+#    or overlap for a whole grid (one trace per line):
+N=$(wc -l < configs/baselines.txt); sbatch --array=0-$((N-1))%4 --export=ALL,CONFIG=configs/baselines.txt slurm/04_profile.sbatch
 
 # 7. correctness: same-seed images vs the reference run (on the login node, CPU only)
 python src/compare_images.py $RESULTS/images/sdxl_resident_1024_24 $RESULTS/images/sdxl_planned_1024_12
@@ -95,7 +100,7 @@ Notes for this cluster:
 - Email alerts: add `--mail-type=END,FAIL --mail-user=<you>` to any `sbatch` command.
 
 You can chain jobs so they start automatically:
-`J=$(sbatch --parsable slurm/02_inventory.sbatch); sbatch --dependency=afterok:$J --array=0-95%4 --export=ALL,CONFIG=configs/planned.txt slurm/03_grid.sbatch`
+`J=$(sbatch --parsable slurm/02_inventory.sbatch); sbatch --dependency=afterok:$J --array=0-151%4 --export=ALL,CONFIG=configs/planned.txt slurm/03_grid.sbatch`
 
 If your compute nodes **do** have internet, nothing changes: jobs still run offline from the cache filled in step A, which keeps runs reproducible.
 
@@ -116,7 +121,7 @@ The guide's general advice (bf16, PyTorch SDPA attention, one fixed precision) s
 ## What each result means for the deliverables
 
 - **Deliverable 1** (inventory + baselines): `inventory/*.json` and the `baselines` rows of `runs.jsonl`.
-- **Deliverable 2** (planner): `plans/*.json`, plus the `planned` vs `depth_K` vs `group_*` rows.
+- **Deliverable 2** (planner): `plans/*.json`, plus the `planned` vs `planned_fill` vs `adaptive` vs `depth_K` vs `group_*` rows. `adaptive mix` rows record `latency_s_median_by_res` and the re-plan counters (`phases_last.adapt_*`).
 - **Deliverable 3** (resolution and PCIe sensitivity, traces):
   - The resolution sweep is already in the grid.
   - For PCIe, compare pinned vs pageable (`planner.py --host-gb 0` forces pageable copies), and plan with `--bw-scale 0.5 / 0.25`.

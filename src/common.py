@@ -12,10 +12,11 @@ DEV = torch.device("cuda")
 
 MODELS = {
     # fits whole on a 16-24 GB GPU -> has a fully-resident baseline
-    "sdxl": dict(repo="stabilityai/stable-diffusion-xl-base-1.0", steps=30, guidance=5.0, call={}),
+    "sdxl": dict(repo="stabilityai/stable-diffusion-xl-base-1.0", steps=30, guidance=5.0, call={},
+                 res=[768, 1024, 1280]),
     # ~33 GB of bf16 weights -> must offload; also stresses the 64 GB host-RAM budget
     "flux": dict(repo="black-forest-labs/FLUX.1-schnell", steps=4, guidance=0.0,
-                 call=dict(max_sequence_length=256)),
+                 call=dict(max_sequence_length=256), res=[512, 768, 1024]),
 }
 
 
@@ -70,12 +71,61 @@ def force_cuda_execution_device(pipe):
 def host_stats():
     out = {"rss_gb": psutil.Process().memory_info().rss / GB,
            "maxrss_gb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024 ** 2}
-    try:  # newer PyTorch only
+    try:  # newer PyTorch only. Tensor.pin_memory() and Diffusers' pinned copies go through this allocator.
         hs = torch.cuda.host_memory_stats()
-        out["pinned_alloc_gb"] = hs.get("allocated_bytes.current", 0) / GB
+        for k, name in (("allocated_bytes.current", "pinned_alloc_gb"), ("allocated_bytes.peak", "pinned_alloc_peak_gb"),
+                        ("reserved_bytes.current", "pinned_reserved_gb"), ("reserved_bytes.peak", "pinned_reserved_peak_gb")):
+            if k in hs:
+                out[name] = hs[k] / GB
     except Exception:
         pass
     return out
+
+
+class H2DCounter:
+    """Counts host->GPU bytes for ANY offload mode (ours, Diffusers group offload, Accelerate sequential/model
+    offload), by wrapping Tensor.to / Tensor.cuda / Tensor.copy_ while active. The wrapper adds Python overhead
+    to every .to call, so it is used in a separate counting pass, never while latency is measured.
+    Counts every CPU->CUDA copy (weights, latents, embeddings); copies issued from C++ are not seen."""
+
+    def __init__(self):
+        self.bytes, self.copies, self.pinned_bytes = 0, 0, 0
+        self._orig = {}
+
+    def _add(self, src, n):
+        self.bytes += n; self.copies += 1
+        if src.is_pinned():
+            self.pinned_bytes += n
+
+    def __enter__(self):
+        T, c = torch.Tensor, self
+        self._orig = dict(to=T.to, cuda=T.cuda, copy_=T.copy_)
+        o = self._orig
+
+        def to(t, *args, **kw):
+            out = o["to"](t, *args, **kw)
+            if t.device.type == "cpu" and isinstance(out, torch.Tensor) and out.device.type == "cuda":
+                c._add(t, out.numel() * out.element_size())
+            return out
+
+        def cuda(t, *args, **kw):
+            out = o["cuda"](t, *args, **kw)
+            if t.device.type == "cpu":
+                c._add(t, out.numel() * out.element_size())
+            return out
+
+        def copy_(t, src, *args, **kw):
+            if t.device.type == "cuda" and isinstance(src, torch.Tensor) and src.device.type == "cpu":
+                c._add(src, src.numel() * src.element_size())
+            return o["copy_"](t, src, *args, **kw)
+
+        T.to, T.cuda, T.copy_ = to, cuda, copy_
+        return self
+
+    def __exit__(self, *exc):
+        for k, f in self._orig.items():
+            setattr(torch.Tensor, k, f)
+        return False
 
 
 def gpu_stats():
@@ -92,12 +142,18 @@ class PrefetchExecutor:
     * prefetching walks ahead in the traced call order (wrapping into the next denoising step)
       while the bytes of streamed groups on the GPU stay <= window_bytes  (the VRAM budget for streaming),
     * max_depth optionally caps the number of groups in flight (used for fixed-depth ablations),
-    * timing=True measures per-group GPU time and workspace synchronously (inventory runs only).
+    * lookahead {group: d} (from the planner) caps it per position: while group c runs, at most the next d
+      streamed groups are in flight. Missing groups / None = fill the window,
+    * timing=True measures per-group GPU time and workspace synchronously (inventory runs only),
+    * measure=True records CUDA events (no synchronisation) for per-group compute and transfer time; the
+      runtime adapter (adaptive.py) reads them through harvest() and sets on_forward to run at each step.
     """
 
     def __init__(self, module, groups, window_bytes, resident=(), min_group_bytes=4 * MB,
-                 pin=True, max_depth=None, timing=False, assume_order=False):
+                 pin=True, max_depth=None, timing=False, assume_order=False, lookahead=None, order=None):
         self.window, self.max_depth, self.timing, self.pin = window_bytes, max_depth, timing, pin
+        self.lookahead = lookahead
+        self.measure, self.on_forward, self.samples = False, None, []   # samples: (kind, name, start, end)
         self.copy_stream = torch.cuda.Stream()
         self.groups, self.handles = {}, []
         self.order, self.traced, self.calls, self.cursor = [], False, 0, -1
@@ -112,8 +168,8 @@ class PrefetchExecutor:
                 continue
             ts = list(m.parameters()) + list(m.buffers())
             cpu = [t.data.cpu() for t in ts]
-            if pin:
-                cpu = [c.pin_memory() for c in cpu]
+            if pin:   # already pinned when an executor is rebuilt (re-plan): reuse, never double the pinned bytes
+                cpu = [c if c.is_pinned() else c.pin_memory() for c in cpu]
                 self.stats["pinned_bytes"] += b
             for t, c in zip(ts, cpu):
                 t.data = c
@@ -121,6 +177,10 @@ class PrefetchExecutor:
             self.groups[name] = dict(name=name, tensors=ts, cpu=cpu, bytes=b, event=None, on_gpu=False)
             self.handles.append(m.register_forward_pre_hook(self._pre_hook(name)))
             self.handles.append(m.register_forward_hook(self._post_hook(name)))
+        for name, m in groups:   # resident groups: timing-only hooks so the adapter also sees their compute time
+            if name in resident and nbytes(m) >= min_group_bytes:
+                self.handles.append(m.register_forward_pre_hook(self._res_pre(name)))
+                self.handles.append(m.register_forward_hook(self._res_post(name)))
         # everything else (resident groups + glue params) goes to the GPU
         for t in list(module.parameters()) + list(module.buffers()):
             if id(t) not in streamed_ids:
@@ -129,6 +189,10 @@ class PrefetchExecutor:
         self.handles.append(module.register_forward_pre_hook(self._top_pre))
         if assume_order:  # run-once modules (text encoders): registration order ~ execution order
             self.order, self.traced = list(self.groups), True
+        elif order is not None:  # call order known from the inventory (rebuilds): skip the slow tracing forward
+            known = [n for n in order if n in self.groups]
+            if set(known) == set(self.groups):
+                self.order, self.traced = known, True
 
     # -- tracing: the first full forward records the call order, later forwards reuse it
     def _top_pre(self, module, args):
@@ -136,13 +200,47 @@ class PrefetchExecutor:
         if self.calls == 2:
             self.traced = True
         self.cursor = -1 if not self.traced else self.cursor
+        if self.traced and self.on_forward is not None:
+            self.on_forward(self)
+
+    # -- runtime measurement (CUDA events; read later without blocking)
+    def _mark(self, stream):
+        e = torch.cuda.Event(enable_timing=True)
+        e.record(stream)
+        return e
+
+    def _res_pre(self, name):
+        def hook(module, args):
+            if self.measure:
+                self._res_t0 = (name, self._mark(torch.cuda.current_stream()))
+        return hook
+
+    def _res_post(self, name):
+        def hook(module, args, out):
+            if self.measure and getattr(self, "_res_t0", (None,))[0] == name:
+                self.samples.append(("exec", name, self._res_t0[1], self._mark(torch.cuda.current_stream())))
+        return hook
+
+    def harvest(self):
+        """Return [(kind, name, ms)] for finished samples; keep the unfinished ones for later."""
+        done, keep = [], []
+        for kind, name, s, e in self.samples:
+            if e.query():
+                done.append((kind, name, s.elapsed_time(e)))
+            else:
+                keep.append((kind, name, s, e))
+        self.samples = keep
+        return done
 
     def _onload(self, g):
         with torch.cuda.stream(self.copy_stream):
+            s = self._mark(self.copy_stream) if self.measure and self.traced else None
             for t, c in zip(g["tensors"], g["cpu"]):
                 t.data = c.to(DEV, non_blocking=self.pin)
-            g["event"] = torch.cuda.Event()
+            g["event"] = torch.cuda.Event(enable_timing=s is not None)
             g["event"].record(self.copy_stream)
+            if s is not None:
+                self.samples.append(("xfer", g["name"], s, g["event"]))
         g["on_gpu"] = True
         self.gpu_bytes += g["bytes"]
         self.stats["h2d_bytes"] += g["bytes"]
@@ -151,7 +249,10 @@ class PrefetchExecutor:
         if not self.traced or not self.order:
             return
         n, depth = len(self.order), 0
-        for k in range(1, n):
+        limit = n - 1
+        if self.lookahead is not None and self.cursor >= 0:
+            limit = min(limit, self.lookahead.get(self.order[self.cursor], limit))
+        for k in range(1, limit + 1):
             g = self.groups[self.order[(self.cursor + k) % n]]
             if g["on_gpu"]:
                 depth += 1
@@ -178,6 +279,8 @@ class PrefetchExecutor:
             cur.wait_event(g["event"])
             for t in g["tensors"]:
                 t.data.record_stream(cur)   # memory is reused only after compute finishes
+            if self.measure and self.traced:
+                g["t_ev"] = self._mark(cur)
             if self.timing:
                 torch.cuda.synchronize()
                 g["t0"] = time.perf_counter()
@@ -195,6 +298,8 @@ class PrefetchExecutor:
                 pk = torch.cuda.max_memory_allocated()
                 self.work[name] = max(self.work[name], pk - g["m0"])
                 self.stats["abs_peak"] = max(self.stats["abs_peak"], pk)   # phase peak (timing resets peak stats)
+            if g.get("t_ev") is not None:
+                self.samples.append(("exec", name, g.pop("t_ev"), self._mark(torch.cuda.current_stream())))
             for t, c in zip(g["tensors"], g["cpu"]):
                 t.data = c            # drop the GPU copy (weights are read-only: no D2H copy needed)
             g["on_gpu"] = False
@@ -252,9 +357,12 @@ def call_kwargs(model, res, seed):
 # ---------------------------------------------------------------- 3-phase runner used by planned / depth modes
 class PhasedRunner:
     """Text encoders -> denoiser -> VAE, each phase with its own executor, so memory and time are
-    accounted separately per component. plan = dict(resident=[...], window_bytes=int, pin=bool, max_depth=None|int)."""
+    accounted separately per component.
+    plan = dict(resident=[...], window_bytes=int, pin=bool, max_depth=None|int, lookahead=None|{group: depth}),
+    or a multi-resolution plan from planner.py (several inventories): then the runner re-plans for each
+    resolution and adapts the lookahead online (adaptive.py)."""
 
-    def __init__(self, pipe, model, plan, group_mb=256, te_window_bytes=2 * GB):
+    def __init__(self, pipe, model, plan, group_mb=256, te_window_bytes=2 * GB, adapt_steps=3):
         self.pipe, self.model, self.plan, self.group_mb = pipe, model, plan, group_mb
         self.te_window = te_window_bytes
         force_cuda_execution_device(pipe)
@@ -262,6 +370,13 @@ class PhasedRunner:
         self.den_ex = None
         self.te_ex = None
         self.phase = {}
+        self.adapter = None
+        if plan.get("multi"):
+            from adaptive import Adapter
+            self.adapter = Adapter(plan, adapt_steps=adapt_steps, steps=MODELS[model]["steps"])
+            feas = [p for p in plan["by_res"].values() if "infeasible" not in p]
+            # replaced by the per-resolution plan on the first call; pin is needed earlier by the text encoders
+            self.plan = dict(pin=all(p["pin"] for p in feas) if feas else True)
 
     def _encode(self, prompt):
         p = self.pipe
@@ -285,13 +400,35 @@ class PhasedRunner:
         self.phase["te_h2d_gb"] = (sum(ex.stats["h2d_bytes"] for ex in exs) - h0) / GB
         return kw
 
-    def _ensure_den(self):
-        if self.den_ex is None:
-            groups = split_groups(self.den, self.group_mb * MB)
-            self.den_ex = PrefetchExecutor(self.den, groups, self.plan["window_bytes"],
-                                           resident=set(self.plan.get("resident", [])),
-                                           pin=self.plan.get("pin", True), max_depth=self.plan.get("max_depth"),
-                                           timing=self.plan.get("timing", False))
+    def _build_den(self):
+        groups = split_groups(self.den, self.group_mb * MB)
+        self.den_ex = PrefetchExecutor(self.den, groups, self.plan["window_bytes"],
+                                       resident=set(self.plan.get("resident", [])),
+                                       pin=self.plan.get("pin", True), max_depth=self.plan.get("max_depth"),
+                                       timing=self.plan.get("timing", False),
+                                       lookahead=self.plan.get("lookahead") or None, order=self.plan.get("order"))
+
+    def _ensure_den(self, res):
+        ad = self.adapter
+        if ad is None:
+            if self.den_ex is None:
+                self._build_den()
+            return self.den_ex
+        if self.den_ex is None or ad.needs_replan(res):
+            cur = set(self.plan["resident"]) if self.den_ex is not None else None
+            p = ad.plan_for(res, cur)
+            if self.den_ex is None or set(p["resident"]) != cur:
+                if self.den_ex is not None:          # residency changed: move weights, rebuild hooks
+                    self.den_ex.teardown(self.den)
+                    self.den_ex = None
+                    torch.cuda.empty_cache()
+                    ad.stats["rebuilds"] += 1
+                self.plan = p
+                self._build_den()
+            else:                                    # same residency: only the window and the depths change
+                self.plan = p
+                self.den_ex.window = p["window_bytes"]
+            ad.start(p, self.den_ex, res)
         return self.den_ex
 
     def _decode(self, latents, res):
@@ -312,7 +449,9 @@ class PhasedRunner:
         torch.cuda.synchronize(); t0 = time.perf_counter(); torch.cuda.reset_peak_memory_stats()
         kw = self._encode(prompt)
         torch.cuda.synchronize(); t["te_s"] = time.perf_counter() - t0; t["te_peak_gb"] = torch.cuda.max_memory_allocated() / GB
-        ex = self._ensure_den()
+        t3 = time.perf_counter()
+        ex = self._ensure_den(res)
+        t["plan_s"] = time.perf_counter() - t3
         t1 = time.perf_counter(); torch.cuda.reset_peak_memory_stats()
         h2d0 = ex.stats["h2d_bytes"]
         args = call_kwargs(self.model, res, seed)
@@ -327,6 +466,14 @@ class PhasedRunner:
         torch.cuda.synchronize()
         t["vae_s"] = time.perf_counter() - t2; t["vae_peak_gb"] = torch.cuda.max_memory_allocated() / GB
         t["misses"], t["prefetches"] = ex.stats["misses"], ex.stats["prefetches"]
+        # pinned host memory held by our executors (text encoders + denoiser), charged to the host budget
+        t["pinned_gb"] = (ex.stats["pinned_bytes"] + sum(e.stats["pinned_bytes"] for e in self.te_ex)) / GB
+        t["window_gb"] = ex.window / GB
+        if ex.lookahead:
+            t["lookahead_mean"] = sum(ex.lookahead.values()) / len(ex.lookahead)
+        if self.adapter is not None:
+            t.update({f"adapt_{k}": v for k, v in self.adapter.stats.items()})
+            t["planned_res"] = self.plan.get("res")
         t.update({k: v for k, v in self.phase.items()})
         return img, t
 

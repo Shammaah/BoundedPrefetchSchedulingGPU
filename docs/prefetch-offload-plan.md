@@ -105,6 +105,8 @@ offload dominates.
     and prefetch the VAE decoder during the final steps if headroom allows. Offload text encoders fully after encoding.
 17. **Adaptive part.** Re-plan when resolution or batch changes (workspace changes), and update `t_exec`/`t_xfer` with
     an EMA from the first steps so the schedule adapts to the real link.
+    *Status:* 16 and 17 are implemented in `src/planner.py` (`choose_lookahead`, multi-resolution plan) and
+    `src/adaptive.py` (re-plan on resolution change, EMA of CUDA-event timings). Not yet: VAE prefetch.
 18. **Implementation on top of Diffusers.** Extend `hooks/group_offloading.py`: replace the single `next_group` link
     with a bounded queue of up to `d_i` groups on a dedicated copy stream, synchronised with CUDA events (not
     `record_stream`, to keep memory release predictable). Reuse the existing pinned-copy and staging logic, but
