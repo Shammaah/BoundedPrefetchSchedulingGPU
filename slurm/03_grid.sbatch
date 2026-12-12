@@ -1,0 +1,24 @@
+#!/bin/bash
+#SBATCH --job-name=p23-grid
+#SBATCH --gres=gpu:1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=64G
+#SBATCH --time=02:00:00
+#SBATCH --output=logs/%x-%A_%a.out
+# Job array over a config file, one line per job: "model mode res budget_gb".
+#   sbatch --array=0-$(($(wc -l < configs/baselines.txt)-1))%4 --export=ALL,CONFIG=configs/baselines.txt slurm/03_grid.sbatch
+#   sbatch --array=0-$(($(wc -l < configs/planned.txt)-1))%4   --export=ALL,CONFIG=configs/planned.txt   slurm/03_grid.sbatch
+source slurm/_env.sh
+[ -n "$CONFIG" ] || { echo "ERROR: pass --export=ALL,CONFIG=configs/baselines.txt (or planned.txt)"; exit 1; }
+read M MODE R B <<< "$(sed -n "$((SLURM_ARRAY_TASK_ID+1))p" $CONFIG)"
+EXTRA=""
+if [ "$MODE" = planned ]; then
+  PLAN=$RESULTS/plans/${M}_${R}_${B}.json
+  python src/planner.py --inventory $RESULTS/inventory/${M}_${R}.json --pcie $RESULTS/pcie.json \
+         --vram-gb $B --host-gb ${HOST_GB:-48} --out $PLAN || {   # infeasible plan is a result, not a crash
+    python -c "import sys; sys.path.insert(0, 'src'); from jsonl import append; append('$RESULTS/runs.jsonl', dict(model='$M', mode='$MODE', res=$R, budget_gb=$B, status='infeasible', job='$SLURM_JOB_ID'))"
+    exit 0; }
+  EXTRA="--plan $PLAN"
+fi
+python src/run_one.py $M $MODE $R $B $EXTRA --n 10 \
+       --save-images $RESULTS/images/${M}_${MODE}_${R}_${B} --out $RESULTS/runs.jsonl

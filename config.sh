@@ -1,0 +1,29 @@
+# ---- Edit the marked lines for your cluster. Every job and script sources this file. ----
+# PROJ = the folder this repo was cloned into (found automatically from this file's location).
+export PROJ="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Big files (model weights ~45 GB, results, images) go on scratch, not in the repo.
+export WORK=${SCRATCH:-$HOME/scratch}/p23          # <-- change if your scratch has another name
+export HF_HOME=$WORK/hf_cache                      # Hugging Face cache (models, datasets)
+export GENEVAL_DIR=$WORK/geneval                   # GenEval repo clone
+export DET_DIR=$WORK/geneval_detector              # GenEval Mask2Former weights
+export RESULTS=$WORK/results
+
+# Conda env names
+export ENV_MAIN=p23                                # generation / benchmarking (Python 3.11)
+export ENV_GENEVAL=geneval                         # GenEval scoring (Python 3.9, mmdet 2.x)
+
+# PyTorch build. cu126 needs an NVIDIA driver >= 535 (check `nvidia-smi`).
+# Use cu128 for Blackwell (RTX 50xx / B100 / B200) GPUs.
+export TORCH_VERSION=2.8.0 TORCHVISION_VERSION=0.23.0 TORCH_CUDA=cu126
+
+# SLURM: sbatch reads these variables, so you never have to edit the .sbatch files.
+export SBATCH_PARTITION=gpu                        # <-- your GPU partition
+SLURM_ACCOUNT_NAME=""                              # <-- your account, if your cluster requires one
+[ -n "$SLURM_ACCOUNT_NAME" ] && export SBATCH_ACCOUNT=$SLURM_ACCOUNT_NAME
+# Optional: pin a GPU type, e.g. export SBATCH_GRES=gpu:a100:1  (otherwise any 1 GPU)
+
+# Module names differ per cluster: edit if `module avail` shows other names.
+export CONDA_MODULES="anaconda3 miniconda3 miniforge3 Anaconda3 Miniconda3"
+export CUDA_MODULE=""                              # optional, e.g. cuda/12.6 (the pip torch ships its own CUDA)
+

@@ -1,0 +1,17 @@
+#!/bin/bash
+#SBATCH --job-name=p23-ggen
+#SBATCH --gres=gpu:1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=64G
+#SBATCH --time=04:00:00
+#SBATCH --array=0-9
+#SBATCH --output=logs/%x-%A_%a.out
+# 553 GenEval prompts x SAMPLES images, split over 10 array tasks (resumable).
+#   sbatch --export=ALL,CFG="sdxl resident 1024 0" slurm/05_geneval_gen.sbatch
+#   sbatch --export=ALL,CFG="sdxl planned 1024 12" slurm/05_geneval_gen.sbatch
+source slurm/_env.sh
+[ -n "$CFG" ] || { echo 'ERROR: pass --export=ALL,CFG="sdxl resident 1024 0"'; exit 1; }
+read M MODE R B <<< "$CFG"
+EXTRA=""; [ "$MODE" = planned ] && EXTRA="--plan $RESULTS/plans/${M}_${R}_${B}.json"
+python src/gen_geneval.py $M $MODE $R $B $EXTRA --meta $GENEVAL_DIR/prompts/evaluation_metadata.jsonl \
+  --samples ${SAMPLES:-4} --shard $SLURM_ARRAY_TASK_ID --nshards 10 --outdir $RESULTS/geneval/${M}_${MODE}_${R}_${B}

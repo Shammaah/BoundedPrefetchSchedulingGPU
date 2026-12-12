@@ -1,0 +1,37 @@
+# SLURM job output (folder kept via .gitkeep: sbatch needs logs/ to exist at submit time)
+logs/*
+!logs/.gitkeep
+
+# Results, images, traces, plans (these live in $RESULTS on scratch; ignore any local copies)
+results/
+images/
+traces/
+plans/
+report/
+*.nsys-rep
+*.sqlite
+*.jsonl
+!configs/diffusiondb_subset.jsonl
+
+# Model weights, caches and downloaded data (live in $WORK on scratch)
+hf_cache/
+diffusiondb/
+geneval/
+geneval_detector/
+*.safetensors
+*.ckpt
+*.pth
+*.pt
+*.bin
+*.gguf
+*.parquet
+
+# Python / editors
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.venv/
+venv/
+.DS_Store
+.idea/
+.vscode/
