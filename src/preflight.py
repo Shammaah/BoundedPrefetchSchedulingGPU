@@ -54,7 +54,8 @@ except ImportError:
 for rel, fix in (("configs/diffusiondb_subset.jsonl",
                   "python src/prepare_prompts.py --parquet $WORK/diffusiondb/metadata.parquet"),
                  ("configs/baselines.txt", "python src/make_configs.py"),
-                 ("configs/planned.txt", "python src/make_configs.py")):
+                 ("configs/planned.txt", "python src/make_configs.py"),
+                 ("configs/pcie.txt", "python src/make_configs.py")):
     if not os.path.exists(os.path.join(ROOT, rel)):
         problems.append(f"missing {rel}: run {fix}")
 if not os.path.isdir(os.path.join(ROOT, "logs")):

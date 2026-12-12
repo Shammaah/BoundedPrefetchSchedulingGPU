@@ -13,8 +13,10 @@
 #   sbatch --array=0-$(($(wc -l < configs/baselines.txt)-1))%4 --export=ALL,CONFIG=configs/baselines.txt slurm/03_grid.sbatch
 #   sbatch --array=0-$(($(wc -l < configs/planned.txt)-1))%4   --export=ALL,CONFIG=configs/planned.txt   slurm/03_grid.sbatch
 #   sbatch --array=0-$(($(wc -l < configs/pcie.txt)-1))%4      --export=ALL,CONFIG=configs/pcie.txt      slurm/03_grid.sbatch
+# Optional overrides (e.g. for configs/check.txt): RUNS=<jsonl>, IMG_DIR=<dir>, NPROMPTS=<n>.
 source slurm/_env.sh
 [ -n "$CONFIG" ] || { echo "ERROR: pass --export=ALL,CONFIG=configs/baselines.txt (or planned.txt)"; exit 1; }
+RUNS=${RUNS:-$RESULTS/runs.jsonl}; IMG_DIR=${IMG_DIR:-$RESULTS/images}; NPROMPTS=${NPROMPTS:-10}
 read M MODE R B L <<< "$(sed -n "$((SLURM_ARRAY_TASK_ID+1))p" $CONFIG)"
 L=${L:-1.0}                                   # PCIe link: 1.0 (measured), 0.5 / 0.25 (emulated), pageable
 PARGS=(--host-gb ${HOST_GB:-48}); SUF=""
@@ -34,10 +36,10 @@ if [ "$MODE" = planned ] || [ "$MODE" = planned_fill ] || [ "$MODE" = adaptive ]
   mkdir -p $RESULTS/plans
   python src/planner.py --inventory $INV --pcie $RESULTS/pcie.json \
          --vram-gb $B "${PARGS[@]}" --out $PLAN.$SLURM_JOB_ID && mv $PLAN.$SLURM_JOB_ID $PLAN || {   # infeasible plan is a result, not a crash
-    python -c "import sys; sys.path.insert(0, 'src'); from jsonl import append; append('$RESULTS/runs.jsonl', dict(model='$M', mode='$MODE', res='$R', budget_gb=$B, link='$L', status='infeasible', job='$SLURM_JOB_ID'))"
+    python -c "import sys; sys.path.insert(0, 'src'); from jsonl import append; append('$RUNS', dict(model='$M', mode='$MODE', res='$R', budget_gb=$B, link='$L', status='infeasible', job='$SLURM_JOB_ID'))"
     exit 0; }
   EXTRA="--plan $PLAN"
 fi
 [ "$L" = 1.0 ] || EXTRA="$EXTRA --link $L --pcie $RESULTS/pcie.json"
-python src/run_one.py $M $MODE $R $B $EXTRA --n 10 --host-gb ${HOST_GB:-48} \
-       --save-images $RESULTS/images/${M}_${MODE}_${R}_${B}${SUF} --out $RESULTS/runs.jsonl
+python src/run_one.py $M $MODE $R $B $EXTRA --n $NPROMPTS --host-gb ${HOST_GB:-48} \
+       --save-images $IMG_DIR/${M}_${MODE}_${R}_${B}${SUF} --out $RUNS

@@ -26,6 +26,7 @@ Hardware target: one NVIDIA GPU with 16–24 GB VRAM and 64 GB host RAM.
 | `src/adaptive.py` | Runtime adaptation for `adaptive` mode: re-plans when the resolution changes (keeps the resident set unless moving weights pays off), and corrects block and transfer times with an EMA of CUDA-event timings to re-choose the depths. |
 | `src/run_one.py` | Runs one experiment = model, mode, resolution, VRAM budget, and appends a JSON line. Records an OOM as a result. |
 | `src/make_configs.py` | Writes the experiment grids `configs/baselines.txt` (216 runs) and `configs/planned.txt` (152 runs) and `configs/pcie.txt` (96 runs). `--gpu-gb 16` drops the 24 GB budget. |
+| `configs/check.txt` | Four short runs (planner, adaptive across resolutions, emulated slow link, pageable copies) used to check the new code paths before the big grids (run order step 4). |
 | `src/compare_images.py` | Correctness check: compares same-seed images with the reference run. |
 | `src/gen_geneval.py` | Generates GenEval images in its folder layout, split into shards that can resume. |
 | `src/overlap.py` | Reads an nsys trace (measured prompts only) and computes H2D bytes, copy/compute overlap % and exposed transfer time per image. Run by `04_profile.sbatch`. |
@@ -37,10 +38,12 @@ Hardware target: one NVIDIA GPU with 16–24 GB VRAM and 64 GB host RAM.
 
 ## Run order
 
-Always submit jobs **from the repo root** (the folder with `config.sh`). `logs/` is in the repo, so SLURM can write job output.
+Submit every job **from the repo root** (the folder with `config.sh`), after `source config.sh` in each new shell.
+`logs/` is in the repo, so SLURM can write job output. Results go to `$RESULTS` on scratch (set in `config.sh`).
+
+### A. Once, on the login node (needs internet)
 
 ```bash
-# ---------- A. once, on the LOGIN node (needs internet) ----------
 git clone https://github.com/Shammaah/HPC.git ~/HPC && cd ~/HPC
 nano config.sh                       # set WORK (scratch), SBATCH_PARTITION, SLURM_ACCOUNT_NAME, TORCH_CUDA
 source config.sh
@@ -49,43 +52,79 @@ bash env/download_assets.sh          # ~45 GB of weights into $HF_HOME
 conda activate p23                   # if "conda activate" fails here: source env/conda_init.sh first
 python src/prepare_prompts.py --parquet $WORK/diffusiondb/metadata.parquet
 python src/make_configs.py           # 16 GB GPU: python src/make_configs.py --gpu-gb 16
+python -m unittest discover -s tests # planner / adapter / overlap unit tests, CPU only, ~10 s
 python src/preflight.py              # must print "preflight passed"
+```
 
-# ---------- B. GPU jobs, submitted from ~/HPC (source config.sh first in every new shell) ----------
+### B. Check the stack (GPU, ~1 h in total)
+
+```bash
 source config.sh
-sbatch slurm/00_smoke.sbatch         # 1. check everything works (read logs/p23-smoke-<JOBID>.out/.err before going on)
-sbatch slurm/01_pcie.sbatch          # 2. PCIe curve -> $RESULTS/pcie.json
-sbatch slurm/02_inventory.sbatch     # 3. memory inventory, 6 array tasks -> $RESULTS/inventory/
+sbatch slurm/00_smoke.sbatch         # 1. resident vs our executor (depth_1) on 2 prompts, images must match
+#    read logs/p23-smoke-<JOBID>.out/.err before going on
+sbatch slurm/01_pcie.sbatch          # 2. PCIe curve -> $RESULTS/pcie.json                       (both can run
+sbatch slurm/02_inventory.sbatch     # 3. memory inventory, 6 array tasks -> $RESULTS/inventory/  at the same time)
 
-# 4. baselines grid (MVP). %4 = at most 4 jobs at once. The array size follows the config file.
+# 4. after 2 and 3 finish: one run of each new path (planner, adaptive across resolutions, emulated slow link,
+#    pageable copies) on 2 prompts, written to separate files so the real results stay clean
+sbatch --array=0-3 --export=ALL,CONFIG=configs/check.txt,RUNS=$RESULTS/check.jsonl,IMG_DIR=$RESULTS/check_images,NPROMPTS=2 slurm/03_grid.sbatch
+grep -o '"mode": "[^"]*"\|"status": "[^"]*"\|"error": "[^"]*"' $RESULTS/check.jsonl   # all 4 must be "ok"
+```
+
+### C. Experiments (GPU). `%4` = at most 4 array tasks at once; array sizes follow the config files.
+
+```bash
+source config.sh
+# 5. baselines (MVP): resident, model / sequential offload, Diffusers group offload. Needs nothing from B.
 N=$(wc -l < configs/baselines.txt); sbatch --array=0-$((N-1))%4 --export=ALL,CONFIG=configs/baselines.txt slurm/03_grid.sbatch
-# 5. planner (planned), its fill-the-window ablation (planned_fill), adaptive (per resolution and "mix" =
-#    all resolutions in one process), fixed-depth ablations (needs steps 2 and 3 done; plans are made inside the job)
+# 6. planner: planned, planned_fill (ablation), adaptive (per resolution + "mix"), depth_K. Needs 2 and 3.
 N=$(wc -l < configs/planned.txt);   sbatch --array=0-$((N-1))%4 --export=ALL,CONFIG=configs/planned.txt   slurm/03_grid.sbatch
-# 5b. PCIe sensitivity: links emulated at 0.5x / 0.25x of the measured one, plus pageable copies (5th config field)
+# 7. PCIe sensitivity: links emulated at 0.5x / 0.25x, plus pageable copies. Needs 2 and 3.
 N=$(wc -l < configs/pcie.txt);      sbatch --array=0-$((N-1))%4 --export=ALL,CONFIG=configs/pcie.txt      slurm/03_grid.sbatch
 
-# 6. timeline traces + copy/compute overlap -> $RESULTS/overlap.jsonl (nsys; needs step 5 for planned modes)
+# 8. timeline traces + copy/compute overlap -> $RESULTS/traces, $RESULTS/overlap.jsonl. Planned modes need 6
+#    (and 7 for configs with a link field) first, because they reuse its plans. A few chosen configs:
 sbatch --export=ALL,CFG="flux group_block_stream 1024 16" slurm/04_profile.sbatch
 sbatch --export=ALL,CFG="flux planned 1024 16"            slurm/04_profile.sbatch
-#    or overlap for a whole grid (one trace per line):
+#    or overlap for every run of a grid (one exclusive node per line; baselines 216, planned 152, pcie 96 jobs):
 N=$(wc -l < configs/baselines.txt); sbatch --array=0-$((N-1))%4 --export=ALL,CONFIG=configs/baselines.txt slurm/04_profile.sbatch
 
-# 7. correctness (login node, CPU only): every run's same-seed images vs its reference -> correctness.csv,
-#    and the planner/adapter/overlap unit tests
-python src/check_correctness.py $RESULTS/images --out $RESULTS/correctness.csv
-python -m unittest discover -s tests -v
-#    (one pair by hand: python src/compare_images.py $RESULTS/images/sdxl_resident_1024_24 $RESULTS/images/sdxl_planned_1024_12)
-
-# 8. GenEval quality: generate, then score (run eval after all 10 gen shards finish)
+# 9. GenEval quality: generate (10 shards each), then score after all shards finish. "planned" needs 6.
 sbatch --export=ALL,CFG="sdxl resident 1024 0"  slurm/05_geneval_gen.sbatch
 sbatch --export=ALL,CFG="sdxl planned 1024 12"  slurm/05_geneval_gen.sbatch
 sbatch --export=ALL,RUN=sdxl_resident_1024_0    slurm/06_geneval_eval.sbatch
 sbatch --export=ALL,RUN=sdxl_planned_1024_12    slurm/06_geneval_eval.sbatch
-
-# 9. tables, plots and summary.md (budget compliance, prediction error, PCIe, when offload dominates, correctness)
-python src/collect.py $RESULTS/runs.jsonl --outdir $RESULTS/report
 ```
+
+To submit C in one go after B, let SLURM hold each job until what it needs is done:
+
+```bash
+source config.sh
+J5=$(sbatch --parsable --array=0-$(($(wc -l < configs/baselines.txt)-1))%4 --export=ALL,CONFIG=configs/baselines.txt slurm/03_grid.sbatch)
+J6=$(sbatch --parsable --array=0-$(($(wc -l < configs/planned.txt)-1))%4   --export=ALL,CONFIG=configs/planned.txt   slurm/03_grid.sbatch)
+J7=$(sbatch --parsable --array=0-$(($(wc -l < configs/pcie.txt)-1))%4      --export=ALL,CONFIG=configs/pcie.txt      slurm/03_grid.sbatch)
+sbatch --dependency=afterany:$J6 --export=ALL,CFG="flux planned 1024 16" slurm/04_profile.sbatch
+G1=$(sbatch --parsable --export=ALL,CFG="sdxl resident 1024 0" slurm/05_geneval_gen.sbatch)
+G2=$(sbatch --parsable --dependency=afterany:$J6 --export=ALL,CFG="sdxl planned 1024 12" slurm/05_geneval_gen.sbatch)
+sbatch --dependency=afterok:$G1 --export=ALL,RUN=sdxl_resident_1024_0 slurm/06_geneval_eval.sbatch
+sbatch --dependency=afterok:$G2 --export=ALL,RUN=sdxl_planned_1024_12 slurm/06_geneval_eval.sbatch
+```
+
+`afterany` (not `afterok`) on the grids: a run that ends in OOM or "infeasible" is a recorded result, but one
+failed array task would otherwise block everything after it.
+
+### D. Analysis (login node, CPU only, after C)
+
+```bash
+conda activate p23 && source config.sh
+python src/check_correctness.py $RESULTS/images --out $RESULTS/correctness.csv   # every run vs its reference
+python src/collect.py $RESULTS/runs.jsonl --outdir $RESULTS/report
+cat $RESULTS/report/summary.md       # budget compliance, prediction error, when offload dominates, correctness
+#    one pair by hand: python src/compare_images.py $RESULTS/images/sdxl_resident_1024_24 $RESULTS/images/sdxl_planned_1024_12
+```
+
+Re-running a config appends a second line to `runs.jsonl`; tables keep both (pivot tables average them).
+Delete or move `runs.jsonl` before a clean full rerun.
 
 ## Monitoring and controlling jobs (Almesbar HPC)
 
@@ -105,9 +144,6 @@ Notes for this cluster:
 - **Partition:** the scripts use `prod` (the default queue). If GPUs live in a different partition (check `sinfo -o "%P %G"`), set `SBATCH_PARTITION` in `config.sh`.
 - **Interactive debugging** on a GPU node: `srun --partition=devel --nodes=1 --ntasks=1 --gres=gpu:1 --mem=64G --time=1:00:00 --account=<code> --pty /bin/bash`, then `cd ~/HPC && source config.sh && source env/conda_init.sh && conda activate p23`. Use `--partition=prod` if `devel` has no GPUs.
 - Email alerts: add `--mail-type=END,FAIL --mail-user=<you>` to any `sbatch` command.
-
-You can chain jobs so they start automatically:
-`J=$(sbatch --parsable slurm/02_inventory.sbatch); sbatch --dependency=afterok:$J --array=0-151%4 --export=ALL,CONFIG=configs/planned.txt slurm/03_grid.sbatch`
 
 If your compute nodes **do** have internet, nothing changes: jobs still run offline from the cache filled in step A, which keeps runs reproducible.
 
