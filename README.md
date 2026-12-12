@@ -28,7 +28,7 @@ Hardware target: one NVIDIA GPU with 16–24 GB VRAM and 64 GB host RAM.
 | `src/compare_images.py` | Correctness check: compares same-seed images with the reference run. |
 | `src/gen_geneval.py` | Generates GenEval images in its folder layout, split into shards that can resume. |
 | `src/collect.py` | Turns the results into CSV tables, latency vs budget plots, and an OOM grid. |
-| `slurm/*.sbatch` | The jobs below. Partition/account come from `config.sh` (`SBATCH_PARTITION`, `SBATCH_ACCOUNT`), so the files need no edits. |
+| `slurm/*.sbatch` | The jobs below, written to the Almesbar HPC SLURM guide: `#!/bin/bash`, `--partition=prod`, `--nodes=1 --ntasks=1`, `--gres=gpu:1`, `--mem=64G`, separate `.out`/`.err` files with `%j` or `%A_%a`, `module purge` then `module load miniconda/3`. Your `--account` and any partition change come from `config.sh` (`SBATCH_ACCOUNT`, `SBATCH_PARTITION` override the `#SBATCH` lines), so the files need no edits. |
 | `docs/prefetch-offload-plan.md` | The project plan these scripts implement. |
 
 ## Run order
@@ -49,7 +49,7 @@ python src/preflight.py              # must print "preflight passed"
 
 # ---------- B. GPU jobs, submitted from ~/HPC (source config.sh first in every new shell) ----------
 source config.sh
-sbatch slurm/00_smoke.sbatch         # 1. check everything works (read logs/p23-smoke-*.out before going on)
+sbatch slurm/00_smoke.sbatch         # 1. check everything works (read logs/p23-smoke-<JOBID>.out/.err before going on)
 sbatch slurm/01_pcie.sbatch          # 2. PCIe curve -> $RESULTS/pcie.json
 sbatch slurm/02_inventory.sbatch     # 3. memory inventory, 6 array tasks -> $RESULTS/inventory/
 
@@ -74,6 +74,25 @@ sbatch --export=ALL,RUN=sdxl_planned_1024_12    slurm/06_geneval_eval.sbatch
 # 9. tables and plots
 python src/collect.py $RESULTS/runs.jsonl --outdir $RESULTS/report
 ```
+
+## Monitoring and controlling jobs (Almesbar HPC)
+
+```bash
+squeue --user=$USER                         # your queued/running jobs (arrays show as JOBID_TASK)
+scontrol show job <JOBID>                   # details of one job, e.g. 4324_4 for an array task
+sacct -j <JOBID> --format=jobid,jobname,start,elapsed,state,maxrss,nodelist   # finished jobs, incl. peak host RAM
+tail -f logs/p23-smoke-<JOBID>.out          # follow output live (errors go to the matching .err file)
+scancel <JOBID>                             # kill a job or a whole array
+scancel <JOBID>_[4-5]                       # kill some array tasks
+sinfo -o "%P %G %D %t"                      # partitions, GPUs (GRES) and node states
+```
+
+Notes for this cluster:
+- **Memory:** a GPU node gives only 11 GB of host RAM by default, so every job asks for `--mem=64G` explicitly. FLUX needs it (about 34 GB of pinned weights).
+- **Account:** jobs need your HPC project code. Set `SLURM_ACCOUNT_NAME` in `config.sh`; `source config.sh` exports it as `SBATCH_ACCOUNT`, which sbatch applies to every job.
+- **Partition:** the scripts use `prod` (the default queue). If GPUs live in a different partition (check `sinfo -o "%P %G"`), set `SBATCH_PARTITION` in `config.sh`.
+- **Interactive debugging** on a GPU node: `srun --partition=devel --nodes=1 --ntasks=1 --gres=gpu:1 --mem=64G --time=1:00:00 --account=<code> --pty /bin/bash`, then `cd ~/HPC && source config.sh && source env/conda_init.sh && conda activate p23`. Use `--partition=prod` if `devel` has no GPUs.
+- Email alerts: add `--mail-type=END,FAIL --mail-user=<you>` to any `sbatch` command.
 
 You can chain jobs so they start automatically:
 `J=$(sbatch --parsable slurm/02_inventory.sbatch); sbatch --dependency=afterok:$J --array=0-95%4 --export=ALL,CONFIG=configs/planned.txt slurm/03_grid.sbatch`

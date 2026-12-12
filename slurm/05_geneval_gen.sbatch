@@ -1,11 +1,15 @@
 #!/bin/bash
 #SBATCH --job-name=p23-ggen
+#SBATCH --partition=prod
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=64G
 #SBATCH --time=04:00:00
 #SBATCH --array=0-9
 #SBATCH --output=logs/%x-%A_%a.out
+#SBATCH --error=logs/%x-%A_%a.err
 # 553 GenEval prompts x SAMPLES images, split over 10 array tasks (resumable).
 #   sbatch --export=ALL,CFG="sdxl resident 1024 0" slurm/05_geneval_gen.sbatch
 #   sbatch --export=ALL,CFG="sdxl planned 1024 12" slurm/05_geneval_gen.sbatch

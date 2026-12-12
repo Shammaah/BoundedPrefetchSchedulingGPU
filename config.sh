@@ -18,12 +18,12 @@ export ENV_GENEVAL=geneval                         # GenEval scoring (Python 3.9
 export TORCH_VERSION=2.8.0 TORCHVISION_VERSION=0.23.0 TORCH_CUDA=cu126
 
 # SLURM: sbatch reads these variables, so you never have to edit the .sbatch files.
-export SBATCH_PARTITION=gpu                        # <-- your GPU partition
-SLURM_ACCOUNT_NAME=""                              # <-- your account, if your cluster requires one
+export SBATCH_PARTITION=prod                       # Almesbar default queue; check GPU partitions with: sinfo -o "%P %G %D"
+SLURM_ACCOUNT_NAME=""                              # <-- your HPC project code (--account), e.g. hpc_project_code
 [ -n "$SLURM_ACCOUNT_NAME" ] && export SBATCH_ACCOUNT=$SLURM_ACCOUNT_NAME
 # Optional: pin a GPU type, e.g. export SBATCH_GRES=gpu:a100:1  (otherwise any 1 GPU)
 
 # Module names differ per cluster: edit if `module avail` shows other names.
-export CONDA_MODULES="anaconda3 miniconda3 miniforge3 Anaconda3 Miniconda3"
+export CONDA_MODULES="miniconda/3 anaconda3 miniconda3 miniforge3"   # Almesbar: miniconda/3
 export CUDA_MODULE=""                              # optional, e.g. cuda/12.6 (the pip torch ships its own CUDA)
 

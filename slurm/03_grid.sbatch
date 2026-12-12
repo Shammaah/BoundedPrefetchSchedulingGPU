@@ -1,10 +1,14 @@
 #!/bin/bash
 #SBATCH --job-name=p23-grid
+#SBATCH --partition=prod
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=64G
 #SBATCH --time=02:00:00
 #SBATCH --output=logs/%x-%A_%a.out
+#SBATCH --error=logs/%x-%A_%a.err
 # Job array over a config file, one line per job: "model mode res budget_gb".
 #   sbatch --array=0-$(($(wc -l < configs/baselines.txt)-1))%4 --export=ALL,CONFIG=configs/baselines.txt slurm/03_grid.sbatch
 #   sbatch --array=0-$(($(wc -l < configs/planned.txt)-1))%4   --export=ALL,CONFIG=configs/planned.txt   slurm/03_grid.sbatch

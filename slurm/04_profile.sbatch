@@ -1,11 +1,15 @@
 #!/bin/bash
 #SBATCH --job-name=p23-nsys
+#SBATCH --partition=prod
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=64G
 #SBATCH --exclusive
 #SBATCH --time=01:00:00
 #SBATCH --output=logs/%x-%j.out
+#SBATCH --error=logs/%x-%j.err
 # Timeline traces + exact H2D bytes and copy/compute overlap for chosen configs.
 #   sbatch --export=ALL,CFG="flux planned 1024 16" slurm/04_profile.sbatch
 source slurm/_env.sh

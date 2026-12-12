@@ -1,4 +1,6 @@
 # Sourced by every script: makes `conda activate` work in non-interactive shells (sbatch, bash script.sh).
+# In jobs (_env.sh sets PURGE_MODULES=1) start from a clean module set, as the cluster docs recommend.
+[ "${PURGE_MODULES:-0}" = 1 ] && module purge 2>/dev/null
 if ! command -v conda >/dev/null 2>&1; then
   for m in $CONDA_MODULES; do module load "$m" 2>/dev/null && break; done
 fi
