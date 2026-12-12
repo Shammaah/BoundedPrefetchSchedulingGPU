@@ -53,6 +53,25 @@ class PlannerBudget(unittest.TestCase):
             self.assertLessEqual(b, a + 1e-6)
 
 
+class Ablations(unittest.TestCase):
+    def test_no_residency_streams_everything_and_is_not_faster(self):
+        i = inv()
+        full, nores = plan(i, PCIE, 6, 48), plan(i, PCIE, 6, 48, residency=False)
+        self.assertEqual(nores["resident"], [])
+        self.assertFalse(nores["residency_selection"])
+        self.assertLessEqual(vram_used(nores, i), 6 * GB + 1)
+        self.assertGreaterEqual(nores["predicted_step_ms"], full["predicted_step_ms"] - 1e-6)
+
+    def test_no_workspace_spends_the_reserve_on_weights(self):
+        i = inv(res=1280)
+        p, nows = plan(i, PCIE, 6, 48), plan(i, PCIE, 6, 48, reserve_workspace=False)
+        self.assertFalse(nows["reserve_workspace"])
+        res_b = lambda q: sum(i["groups"][n]["bytes"] for n in q["resident"]) + q["window_bytes"]
+        reserve = (i["den_workspace_gb"] + 1.0) * GB          # workspace(res) + headroom
+        self.assertAlmostEqual(res_b(nows) - res_b(p), reserve, delta=1024)
+        self.assertGreater(vram_used(nows, i), 6 * GB)        # real peak would exceed the budget: expect OOM
+
+
 class Lookahead(unittest.TestCase):
     def test_depth_matches_fill_and_is_bounded(self):
         for vram in (5, 6, 8):

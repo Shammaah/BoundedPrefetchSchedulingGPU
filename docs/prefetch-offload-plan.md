@@ -106,12 +106,16 @@ offload dominates.
 17. **Adaptive part.** Re-plan when resolution or batch changes (workspace changes), and update `t_exec`/`t_xfer` with
     an EMA from the first steps so the schedule adapts to the real link.
     *Status:* 16 and 17 are implemented in `src/planner.py` (`choose_lookahead`, multi-resolution plan) and
-    `src/adaptive.py` (re-plan on resolution change, EMA of CUDA-event timings). Not yet: VAE prefetch.
+    `src/adaptive.py` (re-plan on resolution change, EMA of CUDA-event timings). Not yet: VAE prefetch, batch changes.
 18. **Implementation on top of Diffusers.** Extend `hooks/group_offloading.py`: replace the single `next_group` link
     with a bounded queue of up to `d_i` groups on a dedicated copy stream, synchronised with CUDA events (not
     `record_stream`, to keep memory release predictable). Reuse the existing pinned-copy and staging logic, but
     allocate from a fixed-size **pinned pool** whose size is charged to the host budget. Reuse the lazy tracing from
     `LazyPrefetchGroupOffloadingHook` to get block order. Expose it as `apply_planned_offloading(pipe, vram_budget, host_budget)`.
+    *Status:* the memory part is implemented in our own executor (`src/common.py`, `src/ring.py`) rather than as a
+    patch to Diffusers: one GPU ring of the planned window, release by CUDA events (no `record_stream`), and a pinned
+    pool registered in place with `cudaHostRegister` and charged to the host budget. Not done: the Diffusers patch and
+    the `apply_planned_offloading` API.
 
 ### Phase 7 — Correctness (deliverable 4)
 19. **Numerical equivalence.** With the same seed, compare latents/images against B0 (or against B1 when B0 does not
@@ -131,6 +135,7 @@ offload dominates.
 24. **Budget sweep**: smallest VRAM budget each method survives, and latency vs budget curves.
 25. **Ablations**: fixed depth 1/2/4 vs planned depth, with and without residency selection, with and without the
     workspace headroom term (expect OOM at high res without it).
+    *Status:* `depth_1/2/4`, `planned_fill`, `planned_noresid`, `planned_nows` in `configs/planned.txt`.
 26. **Traces**: one timeline per representative config showing stalls (B4) vs hidden transfers (planner).
 
 ### Phase 9 — Analysis and write-up (deliverable 4)

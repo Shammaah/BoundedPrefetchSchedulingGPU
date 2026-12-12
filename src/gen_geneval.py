@@ -11,7 +11,7 @@ ap.add_argument("--nshards", type=int, default=1); ap.add_argument("--outdir", r
 a = ap.parse_args()
 set_vram_budget(a.budget_gb)
 pipe = load_pipe(a.model)
-if a.mode in ("planned", "planned_fill", "adaptive"):
+if a.mode in ("planned", "planned_fill", "planned_noresid", "planned_nows", "adaptive"):
     plan = json.load(open(a.plan))
     if a.mode == "planned_fill":
         plan["lookahead"] = None

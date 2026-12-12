@@ -12,7 +12,7 @@ a = ap.parse_args()
 
 pipe = load_pipe(a.model)
 den = denoiser(pipe)
-inv = {"model": a.model, "res": a.res, "group_mb": a.group_mb, "gpu": torch.cuda.get_device_name(0),
+inv = {"model": a.model, "res": a.res, "group_mb": a.group_mb, **env_info(), "dtype": str(DTYPE),
        "components_gb": {"denoiser": nbytes(den) / GB, "vae": nbytes(pipe.vae) / GB,
                          **{f"text_encoder_{i}": nbytes(te) / GB for i, te in enumerate(text_encoders(pipe))}}}
 run = PhasedRunner(pipe, a.model, dict(window_bytes=0, timing=True), group_mb=a.group_mb)

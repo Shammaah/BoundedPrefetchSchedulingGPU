@@ -1,9 +1,11 @@
 """Shared code: model loading, VRAM budget, offload modes, metrics, and the bounded prefetch executor."""
-import json, os, resource, time
+import hashlib, json, os, resource, socket, subprocess, time
 from collections import defaultdict
 
 import psutil
 import torch
+
+from ring import ALIGN, Ring, align
 
 GB = 1024 ** 3
 MB = 1024 ** 2
@@ -128,6 +130,32 @@ class H2DCounter:
         return False
 
 
+def env_info():
+    """Reproducibility fields recorded in every result: versions, driver, CUDA, PCIe link, host."""
+    out = dict(host=socket.gethostname(), torch=torch.__version__, cuda=torch.version.cuda,
+               gpu=torch.cuda.get_device_name(0))
+    try:
+        import diffusers, transformers, accelerate
+        out.update(diffusers=diffusers.__version__, transformers=transformers.__version__,
+                   accelerate=accelerate.__version__)
+    except Exception:
+        pass
+    q = "driver_version,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max"
+    try:
+        r = subprocess.run(["nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader", "-i",
+                            os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0]],
+                           capture_output=True, text=True, timeout=20).stdout.strip().split("\n")[0]
+        for k, v in zip(q.split(","), [x.strip() for x in r.split(",")]):
+            out[k.replace(".", "_")] = v
+    except Exception:
+        pass
+    return out
+
+
+def file_sha256(path):
+    return hashlib.sha256(open(path, "rb").read()).hexdigest()
+
+
 def gpu_stats():
     return {"peak_alloc_gb": torch.cuda.max_memory_allocated() / GB,
             "peak_reserved_gb": torch.cuda.max_memory_reserved() / GB}
@@ -165,13 +193,56 @@ class SlowLink:
 
 
 # ---------------------------------------------------------------- bounded prefetch executor
+def _layout(tensors):
+    """Byte offsets of tensors packed into one buffer (each aligned to ALIGN), and the total size."""
+    offs, n = [], 0
+    for t in tensors:
+        offs.append(n)
+        n += align(t.numel() * t.element_size())
+    return offs, n
+
+
+def _view(buf, start, like):
+    """A tensor shaped like `like`, backed by buf[start : start + nbytes] (buf is uint8)."""
+    n = like.numel() * like.element_size()
+    return buf[start:start + n].view(like.dtype).view(like.shape)
+
+
+def _host_register(base):
+    """Page-lock an existing CPU buffer in place (exact size, unlike the power-of-two rounding of
+    Tensor.pin_memory()'s caching allocator). Returns True if the buffer is now pinned."""
+    try:
+        torch.cuda.cudart().cudaHostRegister(base.data_ptr(), base.numel() * base.element_size(), 0)
+        return base.is_pinned()
+    except Exception:
+        return False
+
+
+def _host_unregister(base):
+    try:
+        torch.cuda.cudart().cudaHostUnregister(base.data_ptr())
+    except Exception:
+        pass
+
+
 class PrefetchExecutor:
     """Streams groups of a module CPU(pinned) -> GPU on a side CUDA stream.
 
+    Memory (plan step 18):
+    * GPU: streamed groups live in ONE preallocated ring buffer of `window_bytes` (ring.py), allocated at the
+      first load of a phase and freed by release(). A finished group's space is released with an event recorded
+      on the compute stream; the copy stream waits on that event before overwriting it. No record_stream, so
+      memory release is predictable and streamed weights never take more than the ring. If a load cannot fit
+      (should not happen) it falls back to an ordinary allocation, counted in stats["ring_overflow"].
+    * Host: each streamed group's weights are packed into one CPU buffer page-locked in place with
+      cudaHostRegister: a fixed pinned pool of exactly the streamed bytes (stats["pinned_bytes"]), charged to the
+      host budget. Kept on the module, so a rebuilt executor reuses it instead of pinning twice.
+
+    Scheduling:
     * resident groups (and any params not in a group) live on the GPU,
     * streamed groups are copied in just before use and dropped right after,
     * prefetching walks ahead in the traced call order (wrapping into the next denoising step)
-      while the bytes of streamed groups on the GPU stay <= window_bytes  (the VRAM budget for streaming),
+      while the streamed groups fit in the ring (window_bytes, the VRAM budget for streaming),
     * max_depth optionally caps the number of groups in flight (used for fixed-depth ablations),
     * lookahead {group: d} (from the planner) caps it per position: while group c runs, at most the next d
       streamed groups are in flight. Missing groups / None = fill the window,
@@ -185,6 +256,7 @@ class PrefetchExecutor:
                  slow_link=None):
         self.window, self.max_depth, self.timing, self.pin = window_bytes, max_depth, timing, pin
         self.slow_link = slow_link
+        self.buf, self.ring, self.loads = None, None, 0
         self.lookahead = lookahead
         self.measure, self.on_forward, self.samples = False, None, []   # samples: (kind, name, start, end)
         self.copy_stream = torch.cuda.Stream()
@@ -200,14 +272,14 @@ class PrefetchExecutor:
             if name in resident or b < min_group_bytes:
                 continue
             ts = list(m.parameters()) + list(m.buffers())
-            cpu = [t.data.cpu() for t in ts]
-            if pin:   # already pinned when an executor is rebuilt (re-plan): reuse, never double the pinned bytes
-                cpu = [c if c.is_pinned() else c.pin_memory() for c in cpu]
-                self.stats["pinned_bytes"] += b
+            cpu = self._pin_group(m, ts) if pin else [t.data.cpu() for t in ts]
             for t, c in zip(ts, cpu):
                 t.data = c
                 streamed_ids.add(id(t))
-            self.groups[name] = dict(name=name, tensors=ts, cpu=cpu, bytes=b, event=None, on_gpu=False)
+            offs, lay = _layout(cpu)
+            contiguous = all(c.is_contiguous() for c in cpu)
+            self.groups[name] = dict(name=name, tensors=ts, cpu=cpu, bytes=b, event=None, on_gpu=False,
+                                     offs=offs, layout=lay, ringable=contiguous, key=None)
             self.handles.append(m.register_forward_pre_hook(self._pre_hook(name)))
             self.handles.append(m.register_forward_hook(self._post_hook(name)))
         for name, m in groups:   # resident groups: timing-only hooks so the adapter also sees their compute time
@@ -219,6 +291,12 @@ class PrefetchExecutor:
             if id(t) not in streamed_ids:
                 t.data = t.data.to(DEV)
                 self.stats["resident_bytes"] += t.numel() * t.element_size()
+        for name, m in groups:   # a group that became resident on a rebuild: return its pinned pool
+            if name not in self.groups and getattr(m, "_p23_pool", None) is not None:
+                torch.cuda.synchronize()
+                _host_unregister(m._p23_pool)
+                m._p23_pool = None
+        self._lays = [g["layout"] for g in self.groups.values()]
         self.handles.append(module.register_forward_pre_hook(self._top_pre))
         if assume_order:  # run-once modules (text encoders): registration order ~ execution order
             self.order, self.traced = list(self.groups), True
@@ -226,6 +304,54 @@ class PrefetchExecutor:
             known = [n for n in order if n in self.groups]
             if set(known) == set(self.groups):
                 self.order, self.traced = known, True
+
+    def _pin_group(self, m, ts):
+        """Pinned CPU copies of a group's tensors, packed in one page-locked buffer (the pinned pool)."""
+        cpu = [t.data.cpu() for t in ts]
+        if all(c.is_pinned() for c in cpu):          # rebuilt executor: the pool is already there
+            pool = getattr(m, "_p23_pool", None)
+            self.stats["pinned_bytes"] += pool.numel() if pool is not None else sum(
+                c.numel() * c.element_size() for c in cpu)
+            return cpu
+        offs, total = _layout(cpu)
+        base = torch.empty(max(total, 1), dtype=torch.uint8)
+        if _host_register(base):
+            views = []
+            for c, o in zip(cpu, offs):
+                v = _view(base, o, c)
+                v.copy_(c)
+                views.append(v)
+            m._p23_pool = base
+            self.stats["pinned_bytes"] += base.numel()
+            return views
+        self.stats["pin_fallback"] += 1               # cudaHostRegister unavailable: per-tensor pin_memory()
+        out = [c.pin_memory() for c in cpu]
+        self.stats["pinned_bytes"] += sum(c.numel() * c.element_size() for c in out)
+        return out
+
+    # -- GPU ring
+    @property
+    def ring_size(self):
+        """The window, but no more than the streamed groups (or max_depth of them) can use. Follows changes of
+        self.window (adaptive re-plans between calls, after release() has freed the ring).
+        Window 0 (inventory runs): no ring, no prefetch, loads use ordinary allocations."""
+        lays = self._lays
+        if self.window <= 0 or not lays:
+            return 0
+        cap = sum(lays) if not self.max_depth else min(sum(lays), (self.max_depth + 2) * max(lays))
+        return max(min(int(self.window), cap), max(lays))
+
+    def _ensure_ring(self):
+        if self.ring is None and self.ring_size > 0:
+            self.buf = torch.empty(self.ring_size, dtype=torch.uint8, device=DEV)
+            self.ring = Ring(self.ring_size)
+            self.stats["ring_gb"] = self.ring_size / GB
+
+    def _fits(self, g):
+        if self.ring_size > 0 and g["ringable"]:
+            self._ensure_ring()
+            return self.ring.fits(g["layout"])
+        return self.gpu_bytes + g["bytes"] <= self.window
 
     # -- tracing: the first full forward records the call order, later forwards reuse it
     def _top_pre(self, module, args):
@@ -266,10 +392,29 @@ class PrefetchExecutor:
         return done
 
     def _onload(self, g):
+        got = None
+        if self.ring_size > 0 and g["ringable"]:
+            self._ensure_ring()
+            self.loads += 1
+            got = self.ring.alloc(g["layout"], self.loads)
+            if got is None:
+                self.stats["ring_overflow"] += 1
         with torch.cuda.stream(self.copy_stream):
+            if got is not None:
+                start, waits = got
+                for ev in waits:                      # compute is done with the space we overwrite
+                    self.copy_stream.wait_event(ev)
             s = self._mark(self.copy_stream) if self.measure and self.traced else None
-            for t, c in zip(g["tensors"], g["cpu"]):
-                t.data = c.to(DEV, non_blocking=self.pin)
+            if got is not None:
+                for t, c, o in zip(g["tensors"], g["cpu"], g["offs"]):
+                    dst = _view(self.buf, start + o, c)
+                    dst.copy_(c, non_blocking=self.pin)
+                    t.data = dst
+                g["key"] = self.loads
+            else:
+                for t, c in zip(g["tensors"], g["cpu"]):
+                    t.data = c.to(DEV, non_blocking=self.pin)
+                g["key"] = None
             if self.slow_link is not None:
                 self.slow_link.delay(g["bytes"])
             g["event"] = torch.cuda.Event(enable_timing=s is not None)
@@ -292,7 +437,7 @@ class PrefetchExecutor:
             if g["on_gpu"]:
                 depth += 1
                 continue
-            if self.gpu_bytes + g["bytes"] > self.window or (self.max_depth and depth >= self.max_depth):
+            if (self.max_depth and depth >= self.max_depth) or not self._fits(g):
                 break
             self._onload(g)
             self.stats["prefetches"] += 1
@@ -312,8 +457,9 @@ class PrefetchExecutor:
                 self.stats["misses"] += 1
             cur = torch.cuda.current_stream()
             cur.wait_event(g["event"])
-            for t in g["tensors"]:
-                t.data.record_stream(cur)   # memory is reused only after compute finishes
+            if g["key"] is None:            # fallback allocation (no ring): let the allocator track the use
+                for t in g["tensors"]:
+                    t.data.record_stream(cur)
             if self.measure and self.traced:
                 g["t_ev"] = self._mark(cur)
             if self.timing:
@@ -335,21 +481,33 @@ class PrefetchExecutor:
                 self.stats["abs_peak"] = max(self.stats["abs_peak"], pk)   # phase peak (timing resets peak stats)
             if g.get("t_ev") is not None:
                 self.samples.append(("exec", name, g.pop("t_ev"), self._mark(torch.cuda.current_stream())))
-            for t, c in zip(g["tensors"], g["cpu"]):
-                t.data = c            # drop the GPU copy (weights are read-only: no D2H copy needed)
-            g["on_gpu"] = False
-            self.gpu_bytes -= g["bytes"]
+            self._drop(g, torch.cuda.current_stream())
             self._prefetch()
         return hook
 
+    def _drop(self, g, stream):
+        """Point the group back at its CPU copy (weights are read-only: no D2H copy) and free its ring space
+        once `stream` has finished the work queued so far."""
+        if g["key"] is not None:
+            ev = torch.cuda.Event()
+            ev.record(stream)
+            self.ring.release(g["key"], ev)
+            g["key"] = None
+        for t, c in zip(g["tensors"], g["cpu"]):
+            t.data = c
+        g["on_gpu"] = False
+        self.gpu_bytes -= g["bytes"]
+
     def release(self):
-        """Drop prefetched groups (e.g. before VAE decode)."""
+        """Drop prefetched groups and free the ring (e.g. before VAE decode, so the VAE gets the memory)."""
+        cur = torch.cuda.current_stream()
         for g in self.groups.values():
             if g["on_gpu"]:
-                torch.cuda.current_stream().wait_event(g["event"])
-                for t, c in zip(g["tensors"], g["cpu"]):
-                    t.data = c
-                g["on_gpu"] = False
+                cur.wait_event(g["event"])
+                self._drop(g, cur)
+        if self.buf is not None:
+            cur.wait_stream(self.copy_stream)       # the buffer is freed on `cur`, after every copy into it
+            self.buf, self.ring = None, None
         self.gpu_bytes = 0
 
     def teardown(self, module):

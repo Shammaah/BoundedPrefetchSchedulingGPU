@@ -2,6 +2,8 @@
 modes: resident | model | sequential | group_block_<N> | group_block_stream | group_leaf_stream[_lowcpu]
        planned (needs --plan): planner residency + per-position prefetch depth (lookahead)
        planned_fill (same plan, lookahead ignored: prefetch as far as the window allows; ablation)
+       planned_noresid (plan made with --no-residency: everything streamed; ablation)
+       planned_nows (plan made with --no-workspace: no workspace/headroom reserved; ablation, expect OOM at high res)
        adaptive (needs a multi-resolution --plan): re-plans per resolution, adapts depth online from CUDA events
        depth_<K> (our executor, fixed depth K, no residency: ablation)
 res: an integer, or "mix" = cycle the prompts through the model's resolutions in one process (re-planning test)
@@ -29,15 +31,16 @@ a = ap.parse_args()
 res_list = MODELS[a.model]["res"] if a.res == "mix" else [int(a.res)]
 a.res = a.res if a.res == "mix" else int(a.res)
 
-rec = dict(model=a.model, mode=a.mode, res=a.res, budget_gb=a.budget_gb, host_budget_gb=a.host_gb, link=a.link, n=a.n, gpu=torch.cuda.get_device_name(0),
-           job=os.environ.get("SLURM_JOB_ID"), torch=torch.__version__)
+rec = dict(model=a.model, mode=a.mode, res=a.res, budget_gb=a.budget_gb, host_budget_gb=a.host_gb, link=a.link, n=a.n,
+           job=os.environ.get("SLURM_JOB_ID"), prompts_file=os.path.basename(a.prompts),
+           prompts_sha256=file_sha256(a.prompts), seeds="warm-up 0, measured 1000+i, H2D count 999",
+           steps=MODELS[a.model]["steps"], guidance=MODELS[a.model]["guidance"], dtype=str(DTYPE), **env_info())
 prompts = [json.loads(l)["prompt"] for l in open(a.prompts)][: a.n]
 try:
-    import diffusers; rec["diffusers"] = diffusers.__version__
     rec["gpu_total_gb"] = set_vram_budget(a.budget_gb)
     pipe = load_pipe(a.model)
-    if a.mode in ("planned", "planned_fill", "adaptive") or a.mode.startswith("depth_"):
-        if a.mode in ("planned", "planned_fill", "adaptive"):
+    if a.mode in ("planned", "planned_fill", "planned_noresid", "planned_nows", "adaptive") or a.mode.startswith("depth_"):
+        if a.mode in ("planned", "planned_fill", "planned_noresid", "planned_nows", "adaptive"):
             plan = json.load(open(a.plan))
             if a.mode == "planned_fill":
                 plan["lookahead"] = None
@@ -80,7 +83,7 @@ try:
         keys = [k for k in phases[0] if all(isinstance(ph.get(k), (int, float)) for ph in phases)]
         rec["phases_median"] = {k: statistics.median(ph[k] for ph in phases) for k in keys}
         rec["phases_last"] = {k: v for k, v in phases[-1].items() if k.startswith("adapt_")}
-    if a.mode in ("planned", "planned_fill", "adaptive"):   # planner predictions vs measurement (per denoiser step)
+    if a.mode in ("planned", "planned_fill", "planned_noresid", "planned_nows", "adaptive"):   # planner predictions vs measurement (per denoiser step)
         p = runner.plan
         rec["predicted_step_ms"] = p.get("predicted_step_ms_fill" if a.mode == "planned_fill" else "predicted_step_ms")
         rec["compute_step_ms"] = p.get("compute_step_ms")

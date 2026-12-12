@@ -10,10 +10,12 @@ Outputs
   budget_compliance.csv                peak reserved GPU memory vs VRAM budget, pinned vs host budget, planner OOMs
   prediction.csv / prediction.png      planner-predicted vs measured denoiser step time
   pcie_latency.csv / pcie_<model>.png  latency vs PCIe link (1.0, 0.5, 0.25 emulated, pageable)
+  plans_vs_link.csv / .png             how the planner's residency and prefetch depth shift as the link slows
+  min_budget.csv                       smallest VRAM budget each method survives, per model and resolution
   offload_dominance.csv / .png         transfer-to-compute ratio vs slowdown, and the regime of each run
   summary.md                           short written summary of all of the above
   status_grid.csv                      ok / oom / infeasible per config"""
-import argparse, glob, json, os
+import argparse, glob, json, os, re
 import numpy as np
 import pandas as pd, matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt
 
@@ -64,7 +66,7 @@ mem.sort_values(KEY).to_csv(out("transfer_memory_overlap.csv"), index=False)
 bc = df[[c for c in KEY + ["status", "peak_reserved_gb", "pinned_gb", "host_budget_gb"] if c in df]].copy()
 bc["vram_over"] = (bc.budget_gb > 0) & (col(bc, "peak_reserved_gb") > bc.budget_gb + 0.01)
 bc["pinned_over"] = col(bc, "pinned_gb") > col(bc, "host_budget_gb")
-ours = bc["mode"].str.startswith(("planned", "adaptive"))
+ours = bc["mode"].isin(["planned", "planned_fill", "adaptive"])   # not the ablations: they may OOM by design
 bc["planner_oom"] = ours & (bc.status == "oom")          # the planner promised a fit: any OOM is a planner bug
 bc.to_csv(out("budget_compliance.csv"), index=False)
 bad = bc[bc.vram_over | bc.pinned_over | bc.planner_oom]
@@ -111,6 +113,48 @@ if len(pcie_cfg):
             ax.set_title(f"{m}, {b:g} GB"); ax.set_xlabel("PCIe link (x measured)"); ax.set_yscale("log")
         axs[0][0].set_ylabel("s / image"); axs[0][-1].legend(fontsize=7)
         plt.savefig(out(f"pcie_{m}.png"), dpi=150, bbox_inches="tight"); plt.close()
+
+# ---------------------------------------------------------------- smallest budget each method survives
+st = df[(df.link == "1.0") & (df.res != "mix")]
+if len(st):
+    surv = st[st.status == "ok"].groupby(["model", "res", "mode"]).budget_gb.min().unstack("mode")
+    surv.to_csv(out("min_budget.csv"))
+    report.append("## Smallest VRAM budget each method survives (GB, measured link)\n```\n" + surv.to_string() + "\n```\n")
+
+# ---------------------------------------------------------------- how plans shift with the link (plans/*.json)
+PLAN = re.compile(r"^([^_]+)_(\d+)_([0-9.]+)(?:_L([^_]+))?(?:_(noresid|nows))?\.json$")
+prow = []
+for f in glob.glob(os.path.join(here, "plans", "*.json")):
+    mt = PLAN.match(os.path.basename(f))
+    if not mt:
+        continue                                  # multi-resolution plans (adaptive) are not per link
+    p = json.load(open(f))
+    res_b = sum(p["groups"][n]["bytes"] for n in p.get("resident", []) if n in p.get("groups", {}))
+    prow.append(dict(model=mt[1], res=mt[2], budget_gb=float(mt[3]), link=mt[4] or "1.0", variant=mt[5] or "planned",
+                     pin=p.get("pin"), resident_groups=len(p.get("resident", [])), resident_gb=res_b / 1024 ** 3,
+                     window_gb=p.get("window_bytes", 0) / 1024 ** 3, mean_lookahead=p.get("mean_lookahead"),
+                     max_lookahead=p.get("max_lookahead"), predicted_step_ms=p.get("predicted_step_ms"),
+                     predicted_stall_ms=p.get("predicted_stall_ms"), compute_step_ms=p.get("compute_step_ms")))
+if prow:
+    pv = pd.DataFrame(prow)
+    pv["link"] = pd.Categorical(pv.link, [l for l in LINKS if l in set(pv.link)] +
+                                sorted(set(pv.link) - set(LINKS)), ordered=True)
+    pv = pv.sort_values(["model", "res", "variant", "budget_gb", "link"])
+    pv.to_csv(out("plans_vs_link.csv"), index=False)
+    base = pv[(pv.variant == "planned")]
+    multi = base.groupby(["model", "res"]).link.nunique()
+    keys = [k for k, n in multi.items() if n > 1]
+    if keys:
+        fig, axs = plt.subplots(2, len(keys), figsize=(5 * len(keys), 6), squeeze=False)
+        for j, (m, r) in enumerate(keys):
+            d = base[(base.model == m) & (base.res == r)]
+            for b, db in d.groupby("budget_gb"):
+                axs[0][j].plot(db.link.astype(str), db.resident_gb, marker="o", label=f"{b:g} GB")
+                axs[1][j].plot(db.link.astype(str), db.mean_lookahead, marker="o", label=f"{b:g} GB")
+            axs[0][j].set_title(f"{m} {r}px"); axs[0][j].set_ylabel("resident weights (GB)")
+            axs[1][j].set_ylabel("mean prefetch depth"); axs[1][j].set_xlabel("PCIe link (x measured)")
+            axs[0][j].legend(fontsize=7)
+        plt.savefig(out("plans_vs_link.png"), dpi=150, bbox_inches="tight"); plt.close()
 
 # ---------------------------------------------------------------- when does offload dominate?
 # R = time to move this run's H2D bytes over its link / denoiser compute time (inventory, same model+res).

@@ -26,12 +26,14 @@ case $L in
   *) [ "$MODE" = adaptive ] || PARGS+=(--bw-scale $L); SUF=_L$L ;;   # adaptive: nominal plan, learns the link
 esac
 EXTRA=""
-if [ "$MODE" = planned ] || [ "$MODE" = planned_fill ] || [ "$MODE" = adaptive ]; then
+ABL=""                                        # planner ablations get their own plan file
+case $MODE in planned_noresid) PARGS+=(--no-residency); ABL=_noresid ;; planned_nows) PARGS+=(--no-workspace); ABL=_nows ;; esac
+if [[ "$MODE" == planned* ]] || [ "$MODE" = adaptive ]; then
   if [ "$MODE" = adaptive ]; then   # one multi-resolution plan per model and budget, from all its inventories
     PSUF=$SUF; [ "$L" = pageable ] || PSUF=""   # emulated slow link: reuse the nominal plan
     PLAN=$RESULTS/plans/${M}_multi_${B}${PSUF}.json; INV=$(ls $RESULTS/inventory/${M}_*.json)
   else
-    PLAN=$RESULTS/plans/${M}_${R}_${B}${SUF}.json; INV=$RESULTS/inventory/${M}_${R}.json
+    PLAN=$RESULTS/plans/${M}_${R}_${B}${SUF}${ABL}.json; INV=$RESULTS/inventory/${M}_${R}.json
   fi
   mkdir -p $RESULTS/plans
   python src/planner.py --inventory $INV --pcie $RESULTS/pcie.json \

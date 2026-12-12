@@ -24,6 +24,8 @@ L=${L:-1.0}; SUF=""; [ "$L" = 1.0 ] || SUF=_L$L
 mkdir -p $RESULTS/traces
 EXTRA=""
 case $MODE in planned|planned_fill) EXTRA="--plan $RESULTS/plans/${M}_${R}_${B}${SUF}.json";;
+                planned_noresid) EXTRA="--plan $RESULTS/plans/${M}_${R}_${B}${SUF}_noresid.json";;
+                planned_nows) EXTRA="--plan $RESULTS/plans/${M}_${R}_${B}${SUF}_nows.json";;
                 adaptive) PSUF=""; [ "$L" = pageable ] && PSUF=$SUF
                           EXTRA="--plan $RESULTS/plans/${M}_multi_${B}${PSUF}.json";; esac
 [ "$L" = 1.0 ] || EXTRA="$EXTRA --link $L --pcie $RESULTS/pcie.json"

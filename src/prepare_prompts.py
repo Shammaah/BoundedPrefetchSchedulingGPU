@@ -17,4 +17,6 @@ df = df.drop_duplicates("prompt").sample(n=a.n, random_state=a.seed)
 with open(a.out, "w") as f:
     for i, p in enumerate(df.prompt):
         f.write(json.dumps({"id": i, "prompt": p.strip()}) + "\n")
-print("wrote", a.out, "sha256", hashlib.sha256(open(a.out, "rb").read()).hexdigest())
+sha = hashlib.sha256(open(a.out, "rb").read()).hexdigest()
+open(a.out + ".sha256", "w").write(f"{sha}  {os.path.basename(a.out)}\n")   # checked with: sha256sum -c
+print("wrote", a.out, "sha256", sha, "->", a.out + ".sha256")

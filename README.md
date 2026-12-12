@@ -17,7 +17,8 @@ Hardware target: one NVIDIA GPU with 16–24 GB VRAM and 64 GB host RAM.
 | `env/download_assets.sh` | Downloads SDXL, FLUX.1-schnell and DiffusionDB `metadata.parquet` via `src/download_assets.py`. Login node. |
 | `env/conda_init.sh` | Makes `conda activate` work inside sbatch / non-interactive shells. |
 | `src/preflight.py` | Checks packages, cached models, prompt file and `logs/` before you spend GPU hours. Also runs first in the smoke job. |
-| `src/common.py` | Model loading, VRAM budget, Diffusers baseline modes, the **PrefetchExecutor** (bounded prefetch on a copy stream with pinned memory) and the 3-phase runner (text encoders → denoiser → VAE, measured separately). |
+| `src/common.py` | Model loading, VRAM budget, Diffusers baseline modes, the **PrefetchExecutor** and the 3-phase runner (text encoders → denoiser → VAE, measured separately). The executor streams weights into one preallocated GPU ring of exactly the planned window, releases space with CUDA events instead of `record_stream`, and keeps host copies in a pinned pool registered in place with `cudaHostRegister` (exact size, charged to the host budget). |
+| `src/ring.py` | Space bookkeeping for the GPU ring (no torch; unit-tested in `tests/test_ring.py`). |
 | `src/jsonl.py` | File-locked JSON-lines append, so parallel array tasks can share `runs.jsonl` on NFS/Lustre. |
 | `src/prepare_prompts.py` | Picks a fixed set of 200 DiffusionDB prompts and saves it with its hash. |
 | `src/pcie_bench.py` | Measures the PCIe bandwidth/latency curve, pinned vs pageable, idle vs busy. |
@@ -25,13 +26,13 @@ Hardware target: one NVIDIA GPU with 16–24 GB VRAM and 64 GB host RAM.
 | `src/planner.py` | The bounded prefetch planner (deliverable 2). Works on CPU. Chooses the resident set, then the smallest prefetch depth per position that hides each transfer (from measured block ms and PCIe cost). Several inventories give one multi-resolution plan. |
 | `src/adaptive.py` | Runtime adaptation for `adaptive` mode: re-plans when the resolution changes (keeps the resident set unless moving weights pays off), and corrects block and transfer times with an EMA of CUDA-event timings to re-choose the depths. |
 | `src/run_one.py` | Runs one experiment = model, mode, resolution, VRAM budget, and appends a JSON line. Records an OOM as a result. |
-| `src/make_configs.py` | Writes the experiment grids `configs/baselines.txt` (216 runs) and `configs/planned.txt` (152 runs) and `configs/pcie.txt` (96 runs). `--gpu-gb 16` drops the 24 GB budget. |
+| `src/make_configs.py` | Writes the experiment grids `configs/baselines.txt` (216 runs) and `configs/planned.txt` (200 runs) and `configs/pcie.txt` (96 runs). `--gpu-gb 16` drops the 24 GB budget. |
 | `configs/check.txt` | Four short runs (planner, adaptive across resolutions, emulated slow link, pageable copies) used to check the new code paths before the big grids (run order step 4). |
 | `src/compare_images.py` | Correctness check: compares same-seed images with the reference run. |
 | `src/gen_geneval.py` | Generates GenEval images in its folder layout, split into shards that can resume. |
 | `src/overlap.py` | Reads an nsys trace (measured prompts only) and computes H2D bytes, copy/compute overlap % and exposed transfer time per image. Run by `04_profile.sbatch`. |
 | `src/check_correctness.py` | Compares every run's images with the reference for its model and resolution (resident, else model offload) and writes `correctness.csv`. |
-| `tests/test_planner.py` | CPU unit tests: VRAM budget arithmetic, infeasible budgets, pageable fallback, lookahead, multi-resolution fit, adapter, overlap math. |
+| `tests/` | CPU unit tests: VRAM budget arithmetic, infeasible budgets, pageable fallback, ablations, lookahead, multi-resolution fit, adapter, overlap math, and the GPU ring (no overlap with live weights, reused space always waited on). |
 | `src/collect.py` | Turns the results into CSV tables, latency vs budget plots, an OOM grid, and `transfer_memory_overlap.csv` (H2D bytes, pinned memory vs host budget, overlap). |
 | `slurm/*.sbatch` | The jobs below, written to the Almesbar HPC SLURM guide: `#!/bin/bash`, `--partition=prod`, `--nodes=1 --ntasks=1`, `--gres=gpu:1`, `--mem=64G`, separate `.out`/`.err` files with `%j` or `%A_%a`, `module purge` then `module load miniconda/3`. Your `--account` and any partition change come from `config.sh` (`SBATCH_ACCOUNT`, `SBATCH_PARTITION` override the `#SBATCH` lines), so the files need no edits. |
 | `docs/prefetch-offload-plan.md` | The project plan these scripts implement. |
@@ -77,7 +78,8 @@ grep -o '"mode": "[^"]*"\|"status": "[^"]*"\|"error": "[^"]*"' $RESULTS/check.js
 source config.sh
 # 5. baselines (MVP): resident, model / sequential offload, Diffusers group offload. Needs nothing from B.
 N=$(wc -l < configs/baselines.txt); sbatch --array=0-$((N-1))%4 --export=ALL,CONFIG=configs/baselines.txt slurm/03_grid.sbatch
-# 6. planner: planned, planned_fill (ablation), adaptive (per resolution + "mix"), depth_K. Needs 2 and 3.
+# 6. planner: planned, adaptive (per resolution + "mix"), and ablations: planned_fill (fill the window),
+#    planned_noresid (no residency selection), planned_nows (no workspace/headroom term), depth_K. Needs 2 and 3.
 N=$(wc -l < configs/planned.txt);   sbatch --array=0-$((N-1))%4 --export=ALL,CONFIG=configs/planned.txt   slurm/03_grid.sbatch
 # 7. PCIe sensitivity: links emulated at 0.5x / 0.25x, plus pageable copies. Needs 2 and 3.
 N=$(wc -l < configs/pcie.txt);      sbatch --array=0-$((N-1))%4 --export=ALL,CONFIG=configs/pcie.txt      slurm/03_grid.sbatch
@@ -86,7 +88,7 @@ N=$(wc -l < configs/pcie.txt);      sbatch --array=0-$((N-1))%4 --export=ALL,CON
 #    (and 7 for configs with a link field) first, because they reuse its plans. A few chosen configs:
 sbatch --export=ALL,CFG="flux group_block_stream 1024 16" slurm/04_profile.sbatch
 sbatch --export=ALL,CFG="flux planned 1024 16"            slurm/04_profile.sbatch
-#    or overlap for every run of a grid (one exclusive node per line; baselines 216, planned 152, pcie 96 jobs):
+#    or overlap for every run of a grid (one exclusive node per line; baselines 216, planned 200, pcie 96 jobs):
 N=$(wc -l < configs/baselines.txt); sbatch --array=0-$((N-1))%4 --export=ALL,CONFIG=configs/baselines.txt slurm/04_profile.sbatch
 
 # 9. GenEval quality: generate (10 shards each), then score after all shards finish. "planned" needs 6.
@@ -164,19 +166,21 @@ The guide's general advice (bf16, PyTorch SDPA attention, one fixed precision) s
 ## What each result means for the deliverables
 
 - **Deliverable 1** (inventory + baselines): `inventory/*.json` and the `baselines` rows of `runs.jsonl`.
-- **Deliverable 2** (planner): `plans/*.json`, plus the `planned` vs `planned_fill` vs `adaptive` vs `depth_K` vs `group_*` rows. `adaptive mix` rows record `latency_s_median_by_res` and the re-plan counters (`phases_last.adapt_*`).
+- **Deliverable 2** (planner): `plans/*.json`, plus the `planned` vs `planned_fill` / `planned_noresid` / `planned_nows` (ablations) vs `adaptive` vs `depth_K` vs `group_*` rows. `report/min_budget.csv` gives the smallest budget each method survives; `report/plans_vs_link.csv/.png` show how residency and prefetch depth shift as the link slows. `adaptive mix` rows record `latency_s_median_by_res` and the re-plan counters (`phases_last.adapt_*`).
 - **Deliverable 3** (resolution and PCIe sensitivity, traces):
   - The resolution sweep is already in the grid.
   - PCIe: `configs/pcie.txt` (step 5b) runs our executor modes on links emulated at 0.5x and 0.25x of the measured one (`run_one.py --link`; the copy stream busy-waits so each copy takes bytes / slower bandwidth) and with pageable copies. `planned` is re-planned for the slower link; `adaptive` starts from the nominal plan and must learn it online. Results: `report/pcie_latency.csv`, `report/pcie_<model>.png`. Diffusers baselines cannot be slowed this way; for a real second link, rerun on nodes of another PCIe generation with `--constraint`.
   - The timelines are the `traces/*.nsys-rep` files; open them in Nsight Systems. Overlap numbers: `overlap.jsonl`, merged into `report/transfer_memory_overlap.csv`.
 - **Deliverable 4** (correctness + when offload dominates):
   - `correctness.csv` (every run vs its resident / model-offload reference), the unit tests in `tests/`, GenEval summaries.
-  - `report/budget_compliance.csv`: peak reserved GPU memory vs VRAM budget, pinned memory vs host budget, any OOM in a planned mode (a planner bug).
+  - `report/budget_compliance.csv`: peak reserved GPU memory vs VRAM budget, pinned memory vs host budget, any OOM in `planned`, `planned_fill` or `adaptive` (a planner bug; `planned_nows` is expected to OOM at high resolution).
   - `report/prediction.csv`: planner-predicted vs measured step time.
   - `report/offload_dominance.csv/.png`: R = transfer time (H2D bytes / link) / denoiser compute time, against the slowdown vs resident. R >= 1 is transfer-bound (offload dominates, no schedule can hide it); R < 1 with a large slowdown is schedule-bound (hideable but not hidden). `summary.md` lists where each model becomes transfer-bound.
 
 ## Notes and known risks
 
+- Every result records versions, driver, CUDA, PCIe gen/width, host, the prompt file's SHA256 and the seeds. `prepare_prompts.py` also writes `configs/diffusiondb_subset.jsonl.sha256` (`sha256sum -c` checks it).
+- Our executor's pinned memory is registered with `cudaHostRegister`, so it does not appear in PyTorch's `pinned_alloc_*` stats; use `pinned_gb` (our exact accounting). If registration is unavailable it falls back to `pin_memory()` and counts `pin_fallback`.
 - Compute nodes are assumed offline, so jobs set `HF_HUB_OFFLINE=1` and everything is downloaded in step A.
 - Use `--exclusive` (already set on the PCIe and profiling jobs) so another job sharing the PCIe switch doesn't skew timings. Add it to `03_grid` too for final numbers.
 - The executor assumes each offload group's weights are used inside that group's own `forward`. The smoke test (`compare_images` on `depth_1`) catches the rare model where this is false. If a device-mismatch error appears, raise `--group-mb` so that module stays in one group.

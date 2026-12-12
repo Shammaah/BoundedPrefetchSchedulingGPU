@@ -164,16 +164,18 @@ def choose_lookahead(order, g, resident, window, link, eps_ms=0.01, max_iter=Non
     return to_dict(D)
 
 
-def context(inv, pcie, vram_gb, host_gb, headroom_gb=1.0, te_gb=None):
+def context(inv, pcie, vram_gb, host_gb, headroom_gb=1.0, te_gb=None, reserve_workspace=True):
     """Budgets and link for one inventory (one resolution)."""
     g, order = inv["groups"], inv["order"]
     streamable = sorted(set(order))
     total_stream = sum(g[n]["bytes"] for n in streamable)
     te_gb = te_gb if te_gb is not None else sum(v for k, v in inv["components_gb"].items() if k.startswith("text"))
-    fixed = (inv["resident_glue_gb"] + max(inv["den_workspace_gb"], 0) + headroom_gb) * GB
+    fixed = inv["resident_glue_gb"] * GB
+    if reserve_workspace:          # ablation --no-workspace drops workspace(res) + headroom (expect OOM at high res)
+        fixed += (max(inv["den_workspace_gb"], 0) + headroom_gb) * GB
     pin = (total_stream / GB + te_gb) <= host_gb
     link = dict(pcie["pinned_busy" if pin else "pageable_busy"])
-    return dict(g=g, order=order, streamable=streamable, total_stream=total_stream, budget=vram_gb * GB - fixed,
+    return dict(reserve_workspace=reserve_workspace, g=g, order=order, streamable=streamable, total_stream=total_stream, budget=vram_gb * GB - fixed,
                 pin=pin, link=link)
 
 
@@ -187,6 +189,7 @@ def finish_plan(ctx, inv, resident, vram_gb, host_gb, headroom_gb):
         raise Infeasible(f"budget {vram_gb} GB leaves {ctx['budget'] / GB:.2f} GB, largest group "
                          f"{max(g[n]['bytes'] for n in ctx['streamable']) / GB:.2f} GB. Lower --group-mb or raise budget.")
     out = dict(vram_gb=vram_gb, host_gb=host_gb, headroom_gb=headroom_gb, pin=ctx["pin"], res=inv["res"],
+               reserve_workspace=ctx["reserve_workspace"],
                model=inv["model"], resident=sorted(resident), compute_step_ms=sum(g[n]["ms"] for n in order),
                workspace_gb=max(inv["den_workspace_gb"], 0), resident_glue_gb=inv["resident_glue_gb"], link=link,
                order=order, groups={n: dict(bytes=g[n]["bytes"], ms=g[n]["ms"]) for n in ctx["streamable"]})
@@ -202,9 +205,14 @@ def finish_plan(ctx, inv, resident, vram_gb, host_gb, headroom_gb):
             "mean_lookahead": sum(la.values()) / len(la), "max_lookahead": max(la.values())}
 
 
-def plan(inv, pcie, vram_gb, host_gb, headroom_gb=1.0, te_gb=None):
-    ctx = context(inv, pcie, vram_gb, host_gb, headroom_gb, te_gb)
+def plan(inv, pcie, vram_gb, host_gb, headroom_gb=1.0, te_gb=None, residency=True, reserve_workspace=True):
+    """residency=False: ablation, stream every group (no resident set), still with planned depth.
+    reserve_workspace=False: ablation, no workspace / headroom term in the VRAM budget."""
+    ctx = context(inv, pcie, vram_gb, host_gb, headroom_gb, te_gb, reserve_workspace)
     g, order, link, budget, streamable = ctx["g"], ctx["order"], ctx["link"], ctx["budget"], ctx["streamable"]
+    if not residency:
+        out = finish_plan(ctx, inv, set(), vram_gb, host_gb, headroom_gb)
+        return {**out, "residency_selection": False}
     if ctx["total_stream"] <= budget:
         return finish_plan(ctx, inv, set(streamable), vram_gb, host_gb, headroom_gb)
     resident, res_bytes = set(), 0
@@ -277,6 +285,8 @@ if __name__ == "__main__":
     ap.add_argument("--vram-gb", type=float, required=True); ap.add_argument("--host-gb", type=float, default=48)
     ap.add_argument("--headroom-gb", type=float, default=1.0); ap.add_argument("--bw-scale", type=float, default=1.0,
                     help="<1 to plan for a slower link (PCIe sensitivity)")
+    ap.add_argument("--no-residency", action="store_true", help="ablation: no resident set, stream every group")
+    ap.add_argument("--no-workspace", action="store_true", help="ablation: no workspace/headroom term in the budget")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     invs, pcie = [json.load(open(f)) for f in a.inventory], json.load(open(a.pcie))
@@ -285,7 +295,8 @@ if __name__ == "__main__":
             pcie[k]["bw_GBps"] *= a.bw_scale
     try:
         if len(invs) == 1:
-            p = plan(invs[0], pcie, a.vram_gb, a.host_gb, a.headroom_gb)
+            p = plan(invs[0], pcie, a.vram_gb, a.host_gb, a.headroom_gb,
+                     residency=not a.no_residency, reserve_workspace=not a.no_workspace)
             summary = {k: v for k, v in p.items() if k not in ("resident", "lookahead", "order", "groups")}
             summary["resident_groups"] = len(p["resident"])
         else:

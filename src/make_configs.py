@@ -19,7 +19,8 @@ with open(f"{ROOT}/configs/baselines.txt", "w") as f:
             f.write(f"{m} {mode} {r} {b}\n")
 with open(f"{ROOT}/configs/planned.txt", "w") as f:
     for m in RES:
-        for mode, r, b in itertools.product(["planned", "planned_fill", "adaptive", "depth_1", "depth_2", "depth_4"],
+        for mode, r, b in itertools.product(["planned", "planned_fill", "planned_noresid", "planned_nows",
+                                             "adaptive", "depth_1", "depth_2", "depth_4"],
                                             RES[m], BUDGETS):
             f.write(f"{m} {mode} {r} {b}\n")
         for b in BUDGETS:                       # adaptive across resolutions in one process (re-planning)
