@@ -36,26 +36,28 @@ try:
 except Exception:
     pass
 
-# models must be in the local cache (compute nodes are offline)
+# models must be in the local cache (compute nodes are offline). Ask Diffusers for exactly the files a run loads
+# (same lookup as DiffusionPipeline.from_pretrained, incl. the fp16 variant), so a deliberately partial download
+# (SDXL fp16 files only) passes, and a missing file a run needs fails.
+repos = {"sdxl": ("stabilityai/stable-diffusion-xl-base-1.0", {"variant": "fp16"}),
+         "flux": ("black-forest-labs/FLUX.1-schnell", {})}
+models = os.environ.get("MODELS", "sdxl flux").split()
+notes.append(f"models: {' '.join(models)} | precision: {os.environ.get('P23_DTYPE', 'bf16')}")
 try:
-    from huggingface_hub import snapshot_download
-    repos = {"sdxl": "stabilityai/stable-diffusion-xl-base-1.0", "flux": "black-forest-labs/FLUX.1-schnell"}
-    models = os.environ.get("MODELS", "sdxl flux").split()
-    notes.append(f"models: {' '.join(models)} | precision: {os.environ.get('P23_DTYPE', 'bf16')}")
-    for repo in (repos[m] for m in models if m in repos):
+    from diffusers import DiffusionPipeline
+    for m in models:
+        if m not in repos:
+            problems.append(f"unknown model {m!r} in MODELS (known: {', '.join(repos)})")
+            continue
+        repo, kw = repos[m]
         try:
-            path = snapshot_download(repo, local_files_only=True)
-            idx = os.path.join(path, "model_index.json")
-            if not os.path.exists(idx):
-                raise FileNotFoundError(idx)
-            if "stable-diffusion-xl" in repo:      # runs load the fp16 variant files
-                for f in ("unet/diffusion_pytorch_model.fp16.safetensors", "text_encoder/model.fp16.safetensors",
-                          "text_encoder_2/model.fp16.safetensors", "vae/diffusion_pytorch_model.fp16.safetensors"):
-                    if not os.path.exists(os.path.join(path, f)):
-                        raise FileNotFoundError(f)
+            path = DiffusionPipeline.download(repo, local_files_only=True, **kw)
+            if not os.path.exists(os.path.join(path, "model_index.json")):
+                raise FileNotFoundError("model_index.json")
             notes.append(f"cached: {repo}")
         except Exception as e:  # noqa: BLE001
-            problems.append(f"{repo} not in $HF_HOME cache ({type(e).__name__}): run bash env/download_assets.sh")
+            problems.append(f"{repo} not usable from the $HF_HOME cache ({type(e).__name__}: {str(e)[:200]}): "
+                            "run bash env/download_assets.sh")
 except ImportError:
     pass
 
