@@ -52,11 +52,14 @@ def nbytes(module):
 
 
 def split_groups(module, max_bytes, prefix="", out=None):
-    """Split a model into offload groups of at most ~max_bytes, following the module tree."""
+    """Split a model into offload groups of at most ~max_bytes, following the module tree.
+    A ModuleList / ModuleDict is never a group: it is never called, so its hooks would never load its weights
+    (in SDXL e.g. down_blocks.2.resnets, mid_block.resnets). Its children are grouped instead."""
     out = [] if out is None else out
     kids = list(module.named_children())
     size = nbytes(module)
-    if size <= max_bytes or not kids:
+    container = isinstance(module, (torch.nn.ModuleList, torch.nn.ModuleDict))
+    if (size <= max_bytes and not container) or not kids:
         if size > 0:
             out.append((prefix or "root", module))
         return out
