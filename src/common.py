@@ -71,6 +71,15 @@ def force_cuda_execution_device(pipe):
     pipe.__class__ = type(cls.__name__ + "OnCuda", (cls,), {"_execution_device": property(lambda s: DEV)})
 
 
+def inputs_to_cuda(module):
+    """Move a module's tensor inputs to CUDA before its forward. Diffusers >= 0.43 puts the token ids on the device of
+    the text encoder's weights, which our executor keeps on CPU between uses, so the ids would stay on CPU."""
+    mv = lambda x: x.to(DEV) if torch.is_tensor(x) else x
+    module.register_forward_pre_hook(
+        lambda m, args, kwargs: (tuple(mv(a) for a in args), {k: mv(v) for k, v in kwargs.items()}),
+        with_kwargs=True)
+
+
 def host_stats():
     out = {"rss_gb": psutil.Process().memory_info().rss / GB,
            "maxrss_gb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024 ** 2}
@@ -621,6 +630,8 @@ class PhasedRunner:
             self.te_ex = [PrefetchExecutor(te, split_groups(te, self.group_mb * MB), self.te_window,
                                            pin=self.plan.get("pin", True), assume_order=True,
                                            slow_link=self.slow_link) for te in tes]
+            for te in tes:
+                inputs_to_cuda(te)
         exs = self.te_ex
         h0 = sum(ex.stats["h2d_bytes"] for ex in exs)
         with torch.no_grad():
