@@ -22,18 +22,27 @@ bash setup.sh                 # once, ~30-40 min: Miniforge (if no conda), env, 
 
 tmux new -s p23               # keeps running if the terminal closes (Ctrl+B then D detaches; tmux attach -t p23)
 bash run.sh check             # ~20-40 min: smoke test, PCIe curve, inventory, 4 check runs; every line must say "ok"
-bash run.sh all               # ~196 runs, several hours; rerun the same command to resume after a stop
+bash run.sh all               # ~196 runs + 2 traces, several hours; rerun the same command to resume after a stop
 bash run.sh status            # progress, from any terminal
 
 bash run.sh report            # tables + summary -> data/results/report/summary.md
 jupyter lab notebooks/reproduce_report.ipynb    # all report figures and tables (conda activate p23 first)
 ```
 
+**Timeline traces (deliverable 3) need Nsight Systems.** Install it before `run.sh all`. You can get the Linux `.deb` from https://developer.nvidia.com/nsight-systems, or run `sudo apt install nsight-systems-cli` if NVIDIA's CUDA apt repository is set up. Check it with `nsys --version`.
+
+`run.sh all` then records two timelines at the largest resolution and second budget:
+- Diffusers' stream prefetch (`group_block_stream`, depth 1)
+- our `planned` schedule
+
+Without nsys, that step is skipped with a note. Run `bash run.sh traces` later to record them.
+
 Optional steps:
 
 ```bash
 bash setup.sh --geneval && bash run.sh geneval      # GenEval quality on 50 prompts, reference vs planner
-bash run.sh profile "sdxl planned 1024 3"           # nsys timeline + copy/compute overlap (needs Nsight Systems)
+LIMIT=0 SAMPLES=4 bash run.sh geneval               # the full GenEval set (553 prompts x 4 images; ~1-2 days here)
+bash run.sh profile "sdxl planned 768 3.5"          # a trace for any other config
 ```
 
 **Other GPUs:** put your values in `config.local.sh`. It is not committed, and it overrides `config.sh`. Then run `python src/make_configs.py`. For example, for 8 GB:
@@ -55,12 +64,12 @@ echo 'export P23_BUDGETS="7 6 5 4" HEADROOM_GB=0.75' > config.local.sh
 |---|---|
 | `config.sh` | All settings: data folder, conda env names, PyTorch CUDA build, precision, resolutions, VRAM budgets, host budget, prompts per run. Every script sources it. |
 | `setup.sh` | One-time setup (see Quick start). |
-| `run.sh` | Runs the experiments one after another with a log per step in `logs/`. Stages: `check`, `grid`, `all`, `report`, `status`, `geneval`, `profile`. |
+| `run.sh` | Runs the experiments one after another with a log per step in `logs/`. Stages: `check`, `grid`, `all`, `traces`, `report`, `status`, `geneval`, `profile`. |
 | `scripts/` | One script per step, called by `run.sh`. `smoke.sh`, `pcie.sh`, `inventory.sh <res>`, `run_config.sh "<config line>"` (plans first for planner modes), `profile.sh`, `geneval_gen.sh`, `geneval_eval.sh`. `_env.sh` loads the config and conda env and works offline. |
 | `env/` | `setup_env.sh` builds the conda envs: `p23` (main, from `requirements.txt`) and `geneval`. `conda_init.sh` makes `conda activate` work in scripts. |
 | `requirements.txt` | Pinned packages for the main env (Python 3.11). torch / torchvision come from the PyTorch CUDA index. |
 | `src/download_assets.py` | Downloads SDXL (fp16 weights) and the DiffusionDB prompt metadata. |
-| `src/prepare_prompts.py` | Picks a fixed set of 200 DiffusionDB prompts and saves it with its SHA256. |
+| `src/prepare_prompts.py` | Picks a fixed set of 200 DiffusionDB prompts (safe, unique, at most 77 CLIP tokens so SDXL never truncates them) and saves it with its SHA256. |
 | `src/make_configs.py` | Writes the grids in `configs/`: `baselines.txt`, `planned.txt`, `pcie.txt`, `check.txt`. One run per line: `model mode res budget_gb [link]`. |
 | `src/preflight.py` | Checks packages, GPU, cached model, prompts and grids before any GPU time is spent. |
 | `src/common.py` | Model loading, VRAM budget, the Diffusers baseline modes, the **PrefetchExecutor** and the 3-phase runner (text encoders, denoiser, VAE, each measured separately). The executor works as follows: <ul><li>It streams weights into one preallocated GPU ring of exactly the planned size.</li><li>It frees ring space with CUDA events.</li><li>It keeps host copies in a pinned pool registered with `cudaHostRegister`, and charges that pool to the host budget.</li></ul> |
@@ -93,7 +102,8 @@ Generated and large files are not committed. `data/` holds the model cache, prom
    - `planned_noresid` has no residency selection.
    - `planned_nows` has no workspace reserve, so it may OOM by design.
 4. **pcie**: planner modes on links emulated at 0.5× and 0.25× the measured bandwidth, and with pageable copies, at the middle resolution.
-5. **report**: `check_correctness.py`, then `collect.py`.
+5. **traces**: two nsys timelines, if Nsight Systems is installed.
+6. **report**: `check_correctness.py`, then `collect.py`.
 
 Re-running a config appends a second line to `runs.jsonl`. Tables keep both, and pivot tables average them.
 
@@ -118,6 +128,7 @@ Re-running a config appends a second line to `runs.jsonl`. Tables keep both, and
 ## Notes and known limits
 
 - **Reproducibility.** Every result records the GPU, driver, CUDA, PCIe gen/width, package versions, the prompt file's SHA256 and the seeds. Runs are offline (`HF_HUB_OFFLINE=1`) from the cache `setup.sh` filled.
+- **GPU memory, two views.** `peak_reserved_gb` is PyTorch's allocator, and the VRAM budget applies to it. `nvml_peak_ours_gb` is the whole device as NVML sees it, sampled every 20 ms, minus what other processes held before the run (`nvml_other_gb`). It adds the CUDA context and library workspaces, so it is higher by a few hundred MB.
 - **Pinned-memory accounting.** Our pinned memory is registered with `cudaHostRegister`, so PyTorch's `pinned_alloc_*` stats do not show it. Use `pinned_gb` (our exact accounting) instead. If registration fails, the executor falls back to `pin_memory()` and counts `pin_fallback`.
 - **Group boundaries.** The executor assumes each group's weights are used inside that group's own `forward`. The smoke test catches a model where this is false.
 - **What the planner budgets.** It budgets the denoiser phase. The text-encoder window (2 GB) and the VAE are measured per phase but not planned. The VAE is decoded tiled on small GPUs.

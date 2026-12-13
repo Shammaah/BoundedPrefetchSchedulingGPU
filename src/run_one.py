@@ -37,6 +37,7 @@ rec = dict(model=a.model, mode=a.mode, res=a.res, budget_gb=a.budget_gb, host_bu
            steps=MODELS[a.model]["steps"], guidance=MODELS[a.model]["guidance"], dtype=str(DTYPE),
            vae_tiling=os.environ.get("P23_VAE_TILING", "0") == "1", headroom_gb=float(os.environ.get("HEADROOM_GB", 1.0)), **env_info())
 prompts = [json.loads(l)["prompt"] for l in open(a.prompts)][: a.n]
+nv = NvmlPeak().__enter__()   # whole-device peak incl. CUDA context; started before CUDA initialises
 try:
     rec["gpu_total_gb"] = set_vram_budget(a.budget_gb)
     pipe = load_pipe(a.model)
@@ -108,5 +109,7 @@ except torch.OutOfMemoryError:
     rec.update(status="oom", **host_stats())
 except Exception as e:
     rec.update(status="error", error=repr(e), tb=traceback.format_exc()[-2000:])
+nv.__exit__()
+rec.update(nv.stats())
 write_jsonl(a.out, rec)
 print(json.dumps({k: v for k, v in rec.items() if k not in ("latency_s", "tb")}, indent=1))

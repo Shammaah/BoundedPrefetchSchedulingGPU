@@ -1,5 +1,5 @@
 """Shared code: model loading, VRAM budget, offload modes, metrics, and the bounded prefetch executor."""
-import hashlib, json, os, resource, socket, subprocess, time
+import hashlib, json, os, resource, socket, subprocess, threading, time
 from collections import defaultdict
 
 import psutil
@@ -160,6 +160,46 @@ def file_sha256(path):
 def gpu_stats():
     return {"peak_alloc_gb": torch.cuda.max_memory_allocated() / GB,
             "peak_reserved_gb": torch.cuda.max_memory_reserved() / GB}
+
+
+class NvmlPeak:
+    """Peak device memory as NVML sees it, sampled in a background thread. Unlike PyTorch's allocator peaks it
+    includes the CUDA context, cuBLAS/cuDNN workspaces and other processes (e.g. the desktop). Start it before
+    CUDA is initialised: the first sample is then the memory other processes already hold."""
+
+    def __init__(self, every_s=0.02):
+        self.every_s, self.start, self.peak, self.total, self._t = every_s, None, None, None, None
+
+    def __enter__(self):
+        try:
+            import pynvml
+            pynvml.nvmlInit()
+            h = pynvml.nvmlDeviceGetHandleByIndex(int(os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0] or 0))
+            used = lambda: pynvml.nvmlDeviceGetMemoryInfo(h).used
+            m = pynvml.nvmlDeviceGetMemoryInfo(h)
+            self.total, self.start, self.peak = m.total, m.used, m.used
+        except Exception:   # no NVML (or a UUID in CUDA_VISIBLE_DEVICES): record nothing
+            return self
+        self._stop = threading.Event()
+
+        def poll():
+            while not self._stop.is_set():
+                self.peak = max(self.peak, used())
+                self._stop.wait(self.every_s)
+        self._t = threading.Thread(target=poll, daemon=True)
+        self._t.start()
+        return self
+
+    def __exit__(self, *exc):
+        if self._t is not None:
+            self._stop.set(); self._t.join()
+        return False
+
+    def stats(self):
+        if self.peak is None:
+            return {}
+        return {"nvml_total_gb": self.total / GB, "nvml_other_gb": self.start / GB,      # held before this run
+                "nvml_peak_used_gb": self.peak / GB, "nvml_peak_ours_gb": (self.peak - self.start) / GB}
 
 
 _CYCLES_PER_MS = None

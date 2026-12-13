@@ -4,7 +4,8 @@
 #
 #   bash run.sh check                        # smoke test, PCIe curve, inventory, then the 4 check runs
 #   bash run.sh grid configs/baselines.txt   # one grid, line by line
-#   bash run.sh all                          # check, then the baselines, planned and pcie grids, then report
+#   bash run.sh all                          # check, the baselines, planned and pcie grids, traces, report
+#   bash run.sh traces                       # nsys timelines: Diffusers' depth-1 prefetch vs our planner (needs nsys)
 #   bash run.sh report                       # correctness + tables/plots into $RESULTS/report
 #   bash run.sh status                       # how far each grid is, and failures
 #   bash run.sh geneval                      # optional GenEval scores (needs: bash setup.sh --geneval)
@@ -70,6 +71,15 @@ status() {
   return 0
 }
 
+traces() {   # timelines for deliverable 3: Diffusers' stream prefetch (depth 1) vs the planner, same resolution and budget
+  command -v nsys >/dev/null || { echo "traces skipped: nsys not found (install Nsight Systems, then: bash run.sh traces)"; return 0; }
+  local R=$(echo $SDXL_RES | awk '{print $NF}') B=$(echo $P23_BUDGETS | awk '{print ($2 != "" ? $2 : $1)}') mode
+  for mode in group_block_stream planned; do
+    job "profile-sdxl_${mode}_${R}_${B}" bash scripts/profile.sh "sdxl $mode $R $B"
+  done
+  echo "traces: $RESULTS/traces/*.nsys-rep (open in Nsight Systems); overlap numbers: $RESULTS/overlap.jsonl"
+}
+
 geneval() {   # GenEval on LIMIT prompts: the reference and the planner at the largest resolution, largest budget
   local R=$(echo $SDXL_RES | awk '{print $NF}') B=$(echo $P23_BUDGETS | awk '{print $1}') ref=resident cfg run
   [ "$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -1)" -lt 12000 ] && ref=sequential
@@ -83,10 +93,11 @@ geneval() {   # GenEval on LIMIT prompts: the reference and the planner at the l
 case "${1:-}" in
   check) check ;;
   grid) grid "$2" ;;
-  all) check && for c in baselines planned pcie; do grid "configs/$c.txt"; done; report ;;
+  all) check && for c in baselines planned pcie; do grid "configs/$c.txt"; done; traces; report ;;
+  traces) traces ;;
   report) report ;;
   status) status ;;
   geneval) geneval ;;
   profile) job "profile" bash scripts/profile.sh "$2" ;;
-  *) sed -n '2,12p' "$0"; exit 1 ;;
+  *) sed -n '2,13p' "$0"; exit 1 ;;
 esac

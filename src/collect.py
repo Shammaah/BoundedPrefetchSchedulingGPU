@@ -46,7 +46,7 @@ for (m, r), d in ok[ok.link == "1.0"].groupby(["model", "res"]):
     plt.savefig(out(f"latency_{m}_{r}.png"), dpi=150, bbox_inches="tight"); plt.close()
 
 # ---------------------------------------------------------------- transfer bytes, pinned memory, overlap
-cols = [c for c in KEY + ["latency_s_median", "peak_reserved_gb", "maxrss_gb", "pinned_gb", "host_budget_gb",
+cols = [c for c in KEY + ["latency_s_median", "peak_reserved_gb", "nvml_peak_ours_gb", "maxrss_gb", "pinned_gb", "host_budget_gb",
                           "pinned_within_budget", "h2d_gb_per_image", "h2d_pinned_gb_per_image",
                           "phases_median.den_h2d_gb", "phases_median.te_h2d_gb"] if c in ok]
 mem = ok[cols].copy()
@@ -63,7 +63,8 @@ if os.path.exists(ov_path):
 mem.sort_values(KEY).to_csv(out("transfer_memory_overlap.csv"), index=False)
 
 # ---------------------------------------------------------------- budget compliance
-bc = df[[c for c in KEY + ["status", "peak_reserved_gb", "pinned_gb", "host_budget_gb"] if c in df]].copy()
+bc = df[[c for c in KEY + ["status", "peak_reserved_gb", "nvml_peak_ours_gb", "nvml_other_gb", "pinned_gb",
+                            "host_budget_gb"] if c in df]].copy()
 bc["vram_over"] = (bc.budget_gb > 0) & (col(bc, "peak_reserved_gb") > bc.budget_gb + 0.01)
 bc["pinned_over"] = col(bc, "pinned_gb") > col(bc, "host_budget_gb")
 ours = bc["mode"].isin(["planned", "planned_fill", "adaptive"])   # not the ablations: they may OOM by design
