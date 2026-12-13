@@ -16,4 +16,6 @@ python src/preflight.py
 python src/run_one.py sdxl resident 768 0   --n 2 --save-images $RESULTS/images/smoke_resident --out $RESULTS/smoke.jsonl
 python src/run_one.py sdxl depth_1  768 0   --n 2 --save-images $RESULTS/images/smoke_depth1   --out $RESULTS/smoke.jsonl
 python src/compare_images.py $RESULTS/images/smoke_resident $RESULTS/images/smoke_depth1
-python src/run_one.py flux group_block_stream 512 0 --n 2 --out $RESULTS/smoke.jsonl
+if [[ " $MODELS " == *" flux "* ]]; then
+  python src/run_one.py flux group_block_stream 512 0 --n 2 --out $RESULTS/smoke.jsonl
+fi

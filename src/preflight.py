@@ -39,12 +39,20 @@ except Exception:
 # models must be in the local cache (compute nodes are offline)
 try:
     from huggingface_hub import snapshot_download
-    for repo in ("stabilityai/stable-diffusion-xl-base-1.0", "black-forest-labs/FLUX.1-schnell"):
+    repos = {"sdxl": "stabilityai/stable-diffusion-xl-base-1.0", "flux": "black-forest-labs/FLUX.1-schnell"}
+    models = os.environ.get("MODELS", "sdxl flux").split()
+    notes.append(f"models: {' '.join(models)} | precision: {os.environ.get('P23_DTYPE', 'bf16')}")
+    for repo in (repos[m] for m in models if m in repos):
         try:
             path = snapshot_download(repo, local_files_only=True)
             idx = os.path.join(path, "model_index.json")
             if not os.path.exists(idx):
                 raise FileNotFoundError(idx)
+            if "stable-diffusion-xl" in repo:      # runs load the fp16 variant files
+                for f in ("unet/diffusion_pytorch_model.fp16.safetensors", "text_encoder/model.fp16.safetensors",
+                          "text_encoder_2/model.fp16.safetensors", "vae/diffusion_pytorch_model.fp16.safetensors"):
+                    if not os.path.exists(os.path.join(path, f)):
+                        raise FileNotFoundError(f)
             notes.append(f"cached: {repo}")
         except Exception as e:  # noqa: BLE001
             problems.append(f"{repo} not in $HF_HOME cache ({type(e).__name__}): run bash env/download_assets.sh")

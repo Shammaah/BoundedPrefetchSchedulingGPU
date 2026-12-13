@@ -27,3 +27,9 @@ SLURM_ACCOUNT_NAME=""                              # <-- your HPC project code (
 export CONDA_MODULES="miniconda/3 anaconda3 miniconda3 miniforge3"   # Almesbar: miniconda/3
 export CUDA_MODULE=""                              # optional, e.g. cuda/12.6 (the pip torch ships its own CUDA)
 
+# Models to run: download, preflight, inventory, smoke test and config grids all follow this list.
+# FLUX needs ~33 GB more disk; use MODELS="sdxl" until there is room, then set it back to "sdxl flux".
+export MODELS=${MODELS:-"sdxl flux"}
+# One precision for every run (project rule). V100 and older GPUs have no bf16: use fp16 there.
+# bf16 on A100 / H100 / L40 / RTX 30xx and newer.
+export P23_DTYPE=${P23_DTYPE:-fp16}

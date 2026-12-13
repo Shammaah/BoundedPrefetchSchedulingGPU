@@ -6,9 +6,11 @@ import argparse, itertools, os
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ap = argparse.ArgumentParser()
 ap.add_argument("--gpu-gb", type=float, default=24, help="VRAM of your GPU; budgets above it are dropped")
+ap.add_argument("--models", default=os.environ.get("MODELS", "sdxl flux"), help='e.g. "sdxl" (default: $MODELS)')
 a = ap.parse_args()
 
 RES = {"sdxl": [768, 1024, 1280], "flux": [512, 768, 1024]}   # = MODELS[m]["res"] in common.py
+RES = {m: r for m, r in RES.items() if m in a.models.split()}
 BUDGETS = [b for b in [24, 16, 12, 8] if b <= a.gpu_gb]   # GB
 BASE = ["resident", "model", "sequential", "group_block_1", "group_block_2", "group_block_4",
         "group_block_stream", "group_leaf_stream", "group_leaf_stream_lowcpu"]

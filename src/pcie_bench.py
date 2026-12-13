@@ -5,7 +5,9 @@ import numpy as np, torch
 ap = argparse.ArgumentParser(); ap.add_argument("--out", required=True); a = ap.parse_args()
 sizes_mb = [1, 4, 16, 64, 256, 512, 1024]
 comp = torch.cuda.Stream(); copy = torch.cuda.Stream()
-A = torch.randn(8192, 8192, device="cuda", dtype=torch.bfloat16)
+import os
+DT = {"bf16": torch.bfloat16, "fp16": torch.float16}[os.environ.get("P23_DTYPE", "bf16")]   # same precision as runs
+A = torch.randn(8192, 8192, device="cuda", dtype=DT)
 
 def h2d(mb, pinned, busy, reps=10):
     src = torch.empty(int(mb * 2**20), dtype=torch.uint8, pin_memory=pinned)

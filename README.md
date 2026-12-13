@@ -46,10 +46,12 @@ Submit every job **from the repo root** (the folder with `config.sh`), after `so
 
 ```bash
 git clone https://github.com/Shammaah/HPC.git ~/HPC && cd ~/HPC
-nano config.sh                       # set WORK (scratch), SBATCH_PARTITION, SLURM_ACCOUNT_NAME, TORCH_CUDA
+nano config.sh                       # set WORK (scratch), SBATCH_PARTITION, SLURM_ACCOUNT_NAME, TORCH_CUDA,
+                                     # MODELS ("sdxl" if disk is short; FLUX needs ~33 GB more) and P23_DTYPE
+                                     # (fp16 on V100, which has no bf16; bf16 on A100/H100 and newer)
 source config.sh
 bash env/setup_env.sh                # both envs, ~20-40 min (or: bash env/setup_env.sh main  /  geneval)
-bash env/download_assets.sh          # ~45 GB of weights into $HF_HOME
+bash env/download_assets.sh          # weights for $MODELS into $HF_HOME: SDXL fp16 ~7 GB, FLUX ~33 GB (gated: accept its licence on HF + `hf auth login` first)
 conda activate p23                   # if "conda activate" fails here: source env/conda_init.sh first
 python src/prepare_prompts.py --parquet $WORK/diffusiondb/metadata.parquet
 python src/make_configs.py           # 16 GB GPU: python src/make_configs.py --gpu-gb 16

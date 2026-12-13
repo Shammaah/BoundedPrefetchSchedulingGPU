@@ -9,12 +9,13 @@ from ring import ALIGN, Ring, align
 
 GB = 1024 ** 3
 MB = 1024 ** 2
-DTYPE = torch.bfloat16  # one precision for every run (project rule)
+# one precision for every run (project rule), from config.sh: fp16 on V100 (no bf16 there), bf16 on newer GPUs
+DTYPE = {"bf16": torch.bfloat16, "fp16": torch.float16}[os.environ.get("P23_DTYPE", "bf16")]
 DEV = torch.device("cuda")
 
 MODELS = {
     # fits whole on a 16-24 GB GPU -> has a fully-resident baseline
-    "sdxl": dict(repo="stabilityai/stable-diffusion-xl-base-1.0", steps=30, guidance=5.0, call={},
+    "sdxl": dict(repo="stabilityai/stable-diffusion-xl-base-1.0", steps=30, guidance=5.0, call={}, variant="fp16",
                  res=[768, 1024, 1280]),
     # ~33 GB of bf16 weights -> must offload; also stresses the 64 GB host-RAM budget
     "flux": dict(repo="black-forest-labs/FLUX.1-schnell", steps=4, guidance=0.0,
@@ -33,7 +34,8 @@ def set_vram_budget(budget_gb):
 
 def load_pipe(model):
     from diffusers import DiffusionPipeline
-    pipe = DiffusionPipeline.from_pretrained(MODELS[model]["repo"], torch_dtype=DTYPE)
+    kw = {"variant": MODELS[model]["variant"]} if MODELS[model].get("variant") else {}
+    pipe = DiffusionPipeline.from_pretrained(MODELS[model]["repo"], torch_dtype=DTYPE, **kw)
     pipe.set_progress_bar_config(disable=True)
     return pipe
 
@@ -637,7 +639,13 @@ class PhasedRunner:
                 latents = latents / vae.config.scaling_factor + vae.config.shift_factor
             else:
                 latents = latents / vae.config.scaling_factor
+            # SDXL's VAE overflows in fp16 (black images); like the Diffusers pipeline, decode it in fp32
+            upcast = vae.dtype == torch.float16 and getattr(vae.config, "force_upcast", False)
+            if upcast:
+                vae.to(dtype=torch.float32)
             img = vae.decode(latents.to(vae.dtype), return_dict=False)[0]
+            if upcast:
+                vae.to(dtype=DTYPE)
         vae.to("cpu")
         return p.image_processor.postprocess(img, output_type="pil")[0]
 
