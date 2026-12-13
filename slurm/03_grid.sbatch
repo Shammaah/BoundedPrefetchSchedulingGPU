@@ -20,9 +20,10 @@ RUNS=${RUNS:-$RESULTS/runs.jsonl}; IMG_DIR=${IMG_DIR:-$RESULTS/images}; NPROMPTS
 read M MODE R B L <<< "$(sed -n "$((SLURM_ARRAY_TASK_ID+1))p" $CONFIG)"
 L=${L:-1.0}                                   # PCIe link: 1.0 (measured), 0.5 / 0.25 (emulated), pageable
 PARGS=(--host-gb ${HOST_GB:-48}); SUF=""
+PARGS+=(--headroom-gb ${HEADROOM_GB:-1.0})     # VRAM safety reserve of the planner (config.sh)
 case $L in
   1.0) ;;
-  pageable) PARGS=(--host-gb 0); SUF=_Lpageable ;;      # host budget 0 -> planner chooses pageable copies
+  pageable) PARGS=(--host-gb 0 --headroom-gb ${HEADROOM_GB:-1.0}); SUF=_Lpageable ;;      # host budget 0 -> planner chooses pageable copies
   *) [ "$MODE" = adaptive ] || PARGS+=(--bw-scale $L); SUF=_L$L ;;   # adaptive: nominal plan, learns the link
 esac
 EXTRA=""

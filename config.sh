@@ -35,3 +35,6 @@ export MODELS=${MODELS:-"sdxl flux"}
 export P23_DTYPE=${P23_DTYPE:-fp16}
 # SDXL resolutions (inventory, configs, adaptive "mix"). Small GPUs (<= 8 GB): "512 768 1024".
 export SDXL_RES=${SDXL_RES:-"768 1024 1280"}
+# Small GPUs (<= 8 GB): tiled VAE decode for every run, and a smaller planner safety reserve (GB of VRAM).
+export P23_VAE_TILING=${P23_VAE_TILING:-0}
+export HEADROOM_GB=${HEADROOM_GB:-1.0}

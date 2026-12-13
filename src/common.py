@@ -37,6 +37,8 @@ def load_pipe(model):
     kw = {"variant": MODELS[model]["variant"]} if MODELS[model].get("variant") else {}
     pipe = DiffusionPipeline.from_pretrained(MODELS[model]["repo"], torch_dtype=DTYPE, **kw)
     pipe.set_progress_bar_config(disable=True)
+    if os.environ.get("P23_VAE_TILING", "0") == "1":   # small GPUs: tiled VAE decode, identical for every mode
+        pipe.vae.enable_tiling()
     return pipe
 
 

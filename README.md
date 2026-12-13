@@ -140,13 +140,13 @@ Any Linux machine with an NVIDIA GPU (8 GB or more; 16 GB+ RAM; ~25 GB free disk
 # once: Miniforge (https://github.com/conda-forge/miniforge), then
 git clone https://github.com/Shammaah/HPC.git ~/HPC && cd ~/HPC
 nano config.sh       # MODELS="sdxl"; P23_DTYPE=bf16 (RTX 30xx / A-series and newer; fp16 on older GPUs);
-                     # GPU <= 8 GB: SDXL_RES="512 768 1024"
+                     # GPU <= 8 GB: SDXL_RES="512 768 1024", P23_VAE_TILING=1, HEADROOM_GB=0.5
 source config.sh
 bash env/setup_env.sh main           # (bash env/setup_env.sh geneval only for the GenEval scores)
 bash env/download_assets.sh          # SDXL fp16 ~7 GB + prompt metadata
 conda activate p23
 python src/prepare_prompts.py --parquet $WORK/diffusiondb/metadata.parquet
-python src/make_configs.py --budgets 12 10 8 6    # budgets that fit YOUR GPU: 8 GB card -> --budgets 8 6 4
+python src/make_configs.py --budgets 12 10 8 6    # budgets that fit YOUR GPU: 8 GB -> 8 6 4; 4 GB -> 4 3.5 3
 python -m unittest discover -s tests && python src/preflight.py
 
 tmux new -s p23                      # keeps running if the terminal closes (Ctrl+B then D to detach)
