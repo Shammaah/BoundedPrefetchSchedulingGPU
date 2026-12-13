@@ -32,7 +32,7 @@ res_list = MODELS[a.model]["res"] if a.res == "mix" else [int(a.res)]
 a.res = a.res if a.res == "mix" else int(a.res)
 
 rec = dict(model=a.model, mode=a.mode, res=a.res, budget_gb=a.budget_gb, host_budget_gb=a.host_gb, link=a.link, n=a.n,
-           job=os.environ.get("SLURM_JOB_ID"), prompts_file=os.path.basename(a.prompts),
+           prompts_file=os.path.basename(a.prompts),
            prompts_sha256=file_sha256(a.prompts), seeds="warm-up 0, measured 1000+i, H2D count 999",
            steps=MODELS[a.model]["steps"], guidance=MODELS[a.model]["guidance"], dtype=str(DTYPE),
            vae_tiling=os.environ.get("P23_VAE_TILING", "0") == "1", headroom_gb=float(os.environ.get("HEADROOM_GB", 1.0)), **env_info())

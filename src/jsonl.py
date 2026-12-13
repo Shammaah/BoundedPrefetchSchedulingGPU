@@ -1,5 +1,4 @@
-"""Append one JSON line with an exclusive file lock, so concurrent array tasks on a shared filesystem
-(NFS/Lustre/GPFS) never interleave half-written lines in runs.jsonl."""
+"""Append one JSON line with an exclusive file lock, so two runs writing at once never interleave lines."""
 import fcntl, json, os
 
 

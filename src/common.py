@@ -9,17 +9,14 @@ from ring import ALIGN, Ring, align
 
 GB = 1024 ** 3
 MB = 1024 ** 2
-# one precision for every run (project rule), from config.sh: fp16 on V100 (no bf16 there), bf16 on newer GPUs
+# one precision for every run (project rule), from config.sh: bf16 on Ampere (RTX 30xx / A-series) and newer, else fp16
 DTYPE = {"bf16": torch.bfloat16, "fp16": torch.float16}[os.environ.get("P23_DTYPE", "bf16")]
 DEV = torch.device("cuda")
 
 MODELS = {
-    # fits whole on a 16-24 GB GPU -> has a fully-resident baseline
+    # ~7 GB of 16-bit weights: fits whole on a 12+ GB GPU, must offload on smaller ones
     "sdxl": dict(repo="stabilityai/stable-diffusion-xl-base-1.0", steps=30, guidance=5.0, call={}, variant="fp16",
-                 res=sorted(int(x) for x in os.environ.get("SDXL_RES", "768 1024 1280").split())),
-    # ~33 GB of bf16 weights -> must offload; also stresses the 64 GB host-RAM budget
-    "flux": dict(repo="black-forest-labs/FLUX.1-schnell", steps=4, guidance=0.0,
-                 call=dict(max_sequence_length=256), res=[512, 768, 1024]),
+                 res=sorted(int(x) for x in os.environ.get("SDXL_RES", "512 768 1024").split())),
 }
 
 
@@ -587,14 +584,9 @@ class PhasedRunner:
         exs = self.te_ex
         h0 = sum(ex.stats["h2d_bytes"] for ex in exs)
         with torch.no_grad():
-            if self.model == "flux":
-                pe, pooled, _ = p.encode_prompt(prompt=prompt, prompt_2=None, device=DEV,
-                                                max_sequence_length=MODELS["flux"]["call"]["max_sequence_length"])
-                kw = dict(prompt_embeds=pe, pooled_prompt_embeds=pooled)
-            else:
-                pe, npe, pooled, npooled = p.encode_prompt(prompt=prompt, device=DEV, do_classifier_free_guidance=True)
-                kw = dict(prompt_embeds=pe, negative_prompt_embeds=npe, pooled_prompt_embeds=pooled,
-                          negative_pooled_prompt_embeds=npooled)
+            pe, npe, pooled, npooled = p.encode_prompt(prompt=prompt, device=DEV, do_classifier_free_guidance=True)
+            kw = dict(prompt_embeds=pe, negative_prompt_embeds=npe, pooled_prompt_embeds=pooled,
+                      negative_pooled_prompt_embeds=npooled)
         for ex in exs:
             ex.release()
         self.phase["te_h2d_gb"] = (sum(ex.stats["h2d_bytes"] for ex in exs) - h0) / GB
@@ -636,11 +628,7 @@ class PhasedRunner:
         p, vae = self.pipe, self.pipe.vae
         vae.to(DEV)
         with torch.no_grad():
-            if self.model == "flux":
-                latents = p._unpack_latents(latents, res, res, p.vae_scale_factor)
-                latents = latents / vae.config.scaling_factor + vae.config.shift_factor
-            else:
-                latents = latents / vae.config.scaling_factor
+            latents = latents / vae.config.scaling_factor
             # SDXL's VAE overflows in fp16 (black images); like the Diffusers pipeline, decode it in fp32
             upcast = vae.dtype == torch.float16 and getattr(vae.config, "force_upcast", False)
             if upcast:

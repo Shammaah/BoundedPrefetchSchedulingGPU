@@ -1,11 +1,11 @@
-"""Step 7: correctness over the whole grid. Every run folder in $RESULTS/images (written by 03_grid with the same
+"""Step 7: correctness over the whole grid. Every run folder in $RESULTS/images (written by scripts/run_config.sh with the same
 prompts and seeds) is compared with the reference of its model and resolution:
-  resident at the largest budget that produced images, else `model` offload (FLUX never fits resident), else
+  resident at the largest budget that produced images, else `model` offload, else
   `sequential` offload (small GPUs, where neither fits).
 Offloading only changes where weights live, so images should be bit-identical (max|diff| = 0) or differ by a few
 levels from a different kernel order. Above --tol the run is flagged.
 
-python src/check_correctness.py $RESULTS/images --out $RESULTS/correctness.csv     (CPU only, login node is fine)"""
+python src/check_correctness.py $RESULTS/images --out $RESULTS/correctness.csv     (CPU only)"""
 import argparse, csv, glob, os, re
 import numpy as np
 from PIL import Image

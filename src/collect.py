@@ -19,7 +19,7 @@ import argparse, glob, json, os, re
 import numpy as np
 import pandas as pd, matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt
 
-STEPS = {"sdxl": 30, "flux": 4}          # = MODELS[m]["steps"] in common.py (kept here so this runs without torch)
+STEPS = {"sdxl": 30}          # = MODELS[m]["steps"] in common.py (kept here so this runs without torch)
 LINKS = ["1.0", "0.5", "0.25", "pageable"]
 KEY = ["model", "mode", "res", "budget_gb", "link"]
 

@@ -5,7 +5,7 @@ exposed_ms   = H2D copy time with no kernel running (the transfer cost the GPU a
 Only the measured prompts count: everything is clipped to the NVTX ranges named prompt*, so warm-up, the
 H2D counting pass and model loading are excluded. Numbers are per image (divided by the number of ranges).
 
-python src/overlap.py $RESULTS/traces/flux_planned_1024_16.nsys-rep --out $RESULTS/overlap.jsonl
+python src/overlap.py $RESULTS/traces/sdxl_planned_1024_3.nsys-rep --out $RESULTS/overlap.jsonl
 (the trace name model_mode_res_budget is parsed into the record; .sqlite is exported next to it if missing)"""
 import argparse, json, os, re, sqlite3, subprocess, sys
 

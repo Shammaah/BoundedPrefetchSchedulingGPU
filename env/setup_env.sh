@@ -1,5 +1,5 @@
 #!/bin/bash
-# Run ONCE on the LOGIN node (needs internet).   Usage: bash env/setup_env.sh [main|geneval|all]
+# Creates the conda envs (needs internet; setup.sh calls it).   Usage: bash env/setup_env.sh [main|geneval|all]
 # Creates the conda envs. Safe to re-run: an env that already exists is updated, not recreated.
 set -eo pipefail
 WHAT=${1:-all}
@@ -17,13 +17,14 @@ if [ "$WHAT" = main ] || [ "$WHAT" = all ]; then
       --index-url "https://download.pytorch.org/whl/$TORCH_CUDA"
   pip install -r "$PROJ/requirements.txt"
   python -c "import torch, diffusers, transformers; print('torch', torch.__version__, 'cuda', torch.version.cuda, '| diffusers', diffusers.__version__, '| transformers', transformers.__version__)"
-  command -v nsys >/dev/null || echo "NOTE: nsys not on PATH here; slurm/04_profile.sbatch tries 'module load nsight-systems'."
+  pip install ipykernel jupyterlab        # for notebooks/reproduce_report.ipynb
+  command -v nsys >/dev/null || echo "NOTE: nsys not found; only run.sh profile needs it (Nsight Systems)."
 fi
 
 if [ "$WHAT" = geneval ] || [ "$WHAT" = all ]; then
   # 2) GenEval env (old mmdet 2.x / mmcv-full 1.7 stack, Python 3.9, kept separate on purpose)
   # GenEval's environment.yml pins pip packages that are no longer on PyPI (e.g. nvidia-cublas-cu11==2022.4.8),
-  # so the env is built explicitly: Python 3.9, torch 1.13 + CUDA 11.7 (runs on V100 and newer), the prebuilt
+  # so the env is built explicitly: Python 3.9, torch 1.13 + CUDA 11.7 (any recent NVIDIA GPU), the prebuilt
   # mmcv-full 1.7.2 wheel for that torch, mmdetection 2.x, open_clip and clip_benchmark (what evaluate_images.py
   # imports). A constraints file stops later installs from upgrading torch or numpy.
   [ -d "$GENEVAL_DIR/.git" ] || git clone https://github.com/djghosh13/geneval.git "$GENEVAL_DIR"
@@ -42,7 +43,7 @@ if [ "$WHAT" = geneval ] || [ "$WHAT" = all ]; then
   (cd mmdetection && git checkout 2.x && pip install -c "$CONS" -v -e .)
   # Mask2Former detector weights
   [ -f "$DET_DIR/mask2former_swin-s-p4-w7-224_lsj_8x2_50e_coco.pth" ] || bash ./evaluation/download_models.sh "$DET_DIR/"
-  # evaluate_images.py downloads CLIP ViT-L-14 at run time; fetch it now because compute nodes are offline
+  # evaluate_images.py downloads CLIP ViT-L-14 at run time; fetch it now because runs are offline
   python -c "import open_clip; open_clip.create_model_and_transforms('ViT-L-14', pretrained='openai'); print('CLIP ViT-L-14 cached')"
   python -c "import mmdet, mmcv; print('mmdet', mmdet.__version__, 'mmcv', mmcv.__version__)"
 fi
