@@ -157,7 +157,8 @@ If your compute nodes **do** have internet, nothing changes: jobs still run offl
 | `torch.cuda.is_available()` is False on a GPU node | Driver too old for `TORCH_CUDA`. Check `nvidia-smi`; set `TORCH_VERSION=2.6.0 TORCHVISION_VERSION=0.21.0 TORCH_CUDA=cu118` in `config.sh` and rerun `bash env/setup_env.sh main`. |
 | `sbatch: error: invalid partition` / account required | Set `SBATCH_PARTITION` / `SLURM_ACCOUNT_NAME` in `config.sh` and `source config.sh` again. |
 | `LocalEntryNotFoundError` in a job | Weights are not in `$HF_HOME`; rerun `bash env/download_assets.sh` on the login node with the same `config.sh`. |
-| GenEval env build fails on `mmcv-full` | Follow GenEval's README (`mim install mmcv-full==1.7.1`), or build an Apptainer image from its `environment.yml`. |
+| `No matching distribution found for nvidia-cublas-cu11==2022.4.8` | GenEval's own `environment.yml` no longer installs; `setup_env.sh` now builds the env without it. Remove the half-built env and rerun: `conda env remove -n geneval -y && bash env/setup_env.sh geneval`. |
+| GenEval env build fails on `mmcv-full` (it tries to compile) | The prebuilt wheel is for Python 3.9 + torch 1.13.1 + cu117; check those versions in the `geneval` env. Fallback: `pip install -U openmim && mim install mmcv-full==1.7.2`. |
 
 ## About the Diffusers "Accelerate inference" guide
 
@@ -185,6 +186,6 @@ The guide's general advice (bf16, PyTorch SDPA attention, one fixed precision) s
 - Use `--exclusive` (already set on the PCIe and profiling jobs) so another job sharing the PCIe switch doesn't skew timings. Add it to `03_grid` too for final numbers.
 - The executor assumes each offload group's weights are used inside that group's own `forward`. The smoke test (`compare_images` on `depth_1`) catches the rare model where this is false. If a device-mismatch error appears, raise `--group-mb` so that module stays in one group.
 - FLUX + pinned memory: about 34 GB is pinned. On a 64 GB node keep `--mem=64G` and the planner's `--host-gb 48`. If the job is OOM-killed on the host, lower the host budget (`--export=ALL,CONFIG=...,HOST_GB=32` on the 03_grid submit) so the planner switches to pageable copies.
-- GenEval needs mmdet 2.x with an old mmcv. If `setup_env.sh` fails there, follow GenEval's README. A container (Apptainer) from their `environment.yml` is the fallback.
+- GenEval needs mmdet 2.x with an old mmcv. `setup_env.sh` installs a fixed set (Python 3.9, torch 1.13.1+cu117, prebuilt mmcv-full 1.7.2, mmdet 2.x) instead of GenEval's `environment.yml`, which pins packages no longer on PyPI.
 - Time estimates per image on a 24 GB card: SDXL resident takes a few seconds, sequential offload takes minutes. The `02:00:00` limit on the grid is set for the slow baselines with 10 prompts. Lower `--n` if jobs time out.
 - The planner budgets the denoiser phase. The text-encoder window (2 GB) and the VAE (moved whole) are measured per phase but not planned; at the highest resolutions and smallest budgets, VAE decode can be what runs out of memory.
