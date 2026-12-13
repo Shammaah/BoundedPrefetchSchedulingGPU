@@ -16,7 +16,7 @@ DEV = torch.device("cuda")
 MODELS = {
     # fits whole on a 16-24 GB GPU -> has a fully-resident baseline
     "sdxl": dict(repo="stabilityai/stable-diffusion-xl-base-1.0", steps=30, guidance=5.0, call={}, variant="fp16",
-                 res=[768, 1024, 1280]),
+                 res=sorted(int(x) for x in os.environ.get("SDXL_RES", "768 1024 1280").split())),
     # ~33 GB of bf16 weights -> must offload; also stresses the 64 GB host-RAM budget
     "flux": dict(repo="black-forest-labs/FLUX.1-schnell", steps=4, guidance=0.0,
                  call=dict(max_sequence_length=256), res=[512, 768, 1024]),

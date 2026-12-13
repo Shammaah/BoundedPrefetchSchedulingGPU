@@ -33,3 +33,5 @@ export MODELS=${MODELS:-"sdxl flux"}
 # One precision for every run (project rule). V100 and older GPUs have no bf16: use fp16 there.
 # bf16 on A100 / H100 / L40 / RTX 30xx and newer.
 export P23_DTYPE=${P23_DTYPE:-fp16}
+# SDXL resolutions (inventory, configs, adaptive "mix"). Small GPUs (<= 8 GB): "512 768 1024".
+export SDXL_RES=${SDXL_RES:-"768 1024 1280"}

@@ -1,4 +1,4 @@
-sdxl planned 768 12
-sdxl adaptive mix 12
-sdxl planned 768 12 0.5
-sdxl depth_2 768 12 pageable
+sdxl planned 768 16
+sdxl adaptive mix 16
+sdxl planned 768 16 0.5
+sdxl depth_2 768 16 pageable

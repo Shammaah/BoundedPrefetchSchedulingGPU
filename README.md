@@ -27,6 +27,7 @@ Hardware target: one NVIDIA GPU with 16–24 GB VRAM and 64 GB host RAM.
 | `src/adaptive.py` | Runtime adaptation for `adaptive` mode: re-plans when the resolution changes (keeps the resident set unless moving weights pays off), and corrects block and transfer times with an EMA of CUDA-event timings to re-choose the depths. |
 | `src/run_one.py` | Runs one experiment = model, mode, resolution, VRAM budget, and appends a JSON line. Records an OOM as a result. |
 | `src/make_configs.py` | Writes the experiment grids `configs/baselines.txt` (216 runs) and `configs/planned.txt` (200 runs) and `configs/pcie.txt` (96 runs). `--gpu-gb 16` drops the 24 GB budget. |
+| `run_local.sh` | Runs the job scripts on one local GPU machine without SLURM, one after another, resuming interrupted grids. |
 | `configs/check.txt` | Four short runs (planner, adaptive across resolutions, emulated slow link, pageable copies) used to check the new code paths before the big grids (run order step 4). |
 | `src/compare_images.py` | Correctness check: compares same-seed images with the reference run. |
 | `src/gen_geneval.py` | Generates GenEval images in its folder layout, split into shards that can resume. |
@@ -129,6 +130,33 @@ cat $RESULTS/report/summary.md       # budget compliance, prediction error, when
 
 Re-running a config appends a second line to `runs.jsonl`; tables keep both (pivot tables average them).
 Delete or move `runs.jsonl` before a clean full rerun.
+
+## Running on a single local GPU (no SLURM)
+
+Any Linux machine with an NVIDIA GPU (8 GB or more; 16 GB+ RAM; ~25 GB free disk) can run the SDXL experiments.
+`run_local.sh` runs the same job scripts one after another and resumes an interrupted grid.
+
+```bash
+# once: Miniforge (https://github.com/conda-forge/miniforge), then
+git clone https://github.com/Shammaah/HPC.git ~/HPC && cd ~/HPC
+nano config.sh       # MODELS="sdxl"; P23_DTYPE=bf16 (RTX 30xx / A-series and newer; fp16 on older GPUs);
+                     # GPU <= 8 GB: SDXL_RES="512 768 1024"
+source config.sh
+bash env/setup_env.sh main           # (bash env/setup_env.sh geneval only for the GenEval scores)
+bash env/download_assets.sh          # SDXL fp16 ~7 GB + prompt metadata
+conda activate p23
+python src/prepare_prompts.py --parquet $WORK/diffusiondb/metadata.parquet
+python src/make_configs.py --budgets 12 10 8 6    # budgets that fit YOUR GPU: 8 GB card -> --budgets 8 6 4
+python -m unittest discover -s tests && python src/preflight.py
+
+tmux new -s p23                      # keeps running if the terminal closes (Ctrl+B then D to detach)
+bash run_local.sh check              # smoke, PCIe, inventory, 4 check runs (~30-60 min); all must say "ok"
+NPROMPTS=5 bash run_local.sh all     # then every grid; rerun the same command to resume after a stop
+python src/check_correctness.py $RESULTS/images --out $RESULTS/correctness.csv
+python src/collect.py $RESULTS/runs.jsonl --outdir $RESULTS/report
+```
+
+Logs are in `logs/local-*.log`. Results describe this machine's GPU and PCIe link (recorded in every result).
 
 ## Monitoring and controlling jobs (Almesbar HPC)
 
