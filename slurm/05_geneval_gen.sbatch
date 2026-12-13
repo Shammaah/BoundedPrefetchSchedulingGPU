@@ -18,6 +18,9 @@ source slurm/_env.sh
 read M MODE R B <<< "$CFG"
 EXTRA=""
 case $MODE in planned|planned_fill) EXTRA="--plan $RESULTS/plans/${M}_${R}_${B}.json";;
+                planned_noresid) EXTRA="--plan $RESULTS/plans/${M}_${R}_${B}_noresid.json";;
+                planned_nows) EXTRA="--plan $RESULTS/plans/${M}_${R}_${B}_nows.json";;
                 adaptive) EXTRA="--plan $RESULTS/plans/${M}_multi_${B}.json";; esac
 python src/gen_geneval.py $M $MODE $R $B $EXTRA --meta $GENEVAL_DIR/prompts/evaluation_metadata.jsonl \
-  --samples ${SAMPLES:-4} --shard $SLURM_ARRAY_TASK_ID --nshards 10 --outdir $RESULTS/geneval/${M}_${MODE}_${R}_${B}
+  --samples ${SAMPLES:-4} --shard ${SLURM_ARRAY_TASK_ID:-0} --nshards ${NSHARDS:-10} --limit ${LIMIT:-0} \
+  --outdir $RESULTS/geneval/${M}_${MODE}_${R}_${B}

@@ -9,8 +9,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ap = argparse.ArgumentParser()
 ap.add_argument("--gpu-gb", type=float, default=24, help="VRAM of your GPU; budgets above it are dropped")
 ap.add_argument("--models", default=os.environ.get("MODELS", "sdxl flux"), help='e.g. "sdxl" (default: $MODELS)')
-ap.add_argument("--budgets", type=float, nargs="+", help="VRAM budgets in GB (default 24 16 12 8, up to --gpu-gb)")
+ap.add_argument("--budgets", type=float, nargs="+", help="VRAM budgets in GB (default: $P23_BUDGETS, "
+                "else 24 16 12 8 up to --gpu-gb)")
 a = ap.parse_args()
+if not a.budgets and os.environ.get("P23_BUDGETS", "").strip():
+    a.budgets = [float(x) for x in os.environ["P23_BUDGETS"].split()]
 
 RES = {"sdxl": sorted(int(x) for x in os.environ.get("SDXL_RES", "768 1024 1280").split()),
        "flux": [512, 768, 1024]}                                # = MODELS[m]["res"] in common.py

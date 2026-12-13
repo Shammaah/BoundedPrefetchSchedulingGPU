@@ -5,8 +5,11 @@
 #
 #   bash run_local.sh check                       # smoke test, PCIe curve, inventory, then the 4 check runs
 #   bash run_local.sh grid configs/baselines.txt  # one config file, line by line   (NPROMPTS=5 bash ... for fewer prompts)
-#   bash run_local.sh all                         # check, then baselines, planned and pcie grids
-#   bash run_local.sh profile "sdxl planned 1024 8"   # nsys trace + overlap for one config (needs nsys)
+#   bash run_local.sh all                         # check, then baselines, planned and pcie grids, then report
+#   bash run_local.sh report                      # correctness + tables/plots into $RESULTS/report
+#   bash run_local.sh status                      # how far each grid is, and failures
+#   bash run_local.sh geneval                     # optional GenEval scores (needs WITH_GENEVAL=1 setup)
+#   bash run_local.sh profile "sdxl planned 1024 3"   # nsys trace + overlap for one config (needs nsys)
 # Run it from the repo root, inside tmux so it survives closing the terminal.
 set -o pipefail
 cd "$(dirname "$0")"
@@ -48,10 +51,44 @@ grid() {
   done
 }
 
+report() {
+  source env/conda_init.sh && conda activate "$ENV_MAIN" || return 1
+  python src/check_correctness.py "$RESULTS/images" --out "$RESULTS/correctness.csv"
+  python src/collect.py "$RESULTS/runs.jsonl" --outdir "$RESULTS/report"
+  echo "report: $RESULTS/report (start with summary.md)"
+}
+
+status() {
+  for c in configs/{check,baselines,planned,pcie}.txt; do
+    local name=$(basename "$c" .txt) n d
+    n=$(grep -c . "$c"); d=$( [ -f "logs/local-$name.done" ] && grep -c . "logs/local-$name.done" || echo 0)
+    [ "$name" = check ] && d=$(ls logs/local-check-*.log 2>/dev/null | wc -l)
+    printf '%-10s %4s / %s\n' "$name" "$d" "$n"
+  done
+  [ -f "$RESULTS/runs.jsonl" ] && echo "runs.jsonl by status:" && grep -o '"status": "[^"]*"' "$RESULTS/runs.jsonl" | sort | uniq -c
+  local bad=$(grep -l "Traceback\|Error" logs/local-*.log 2>/dev/null | head -5)
+  [ -n "$bad" ] && echo "logs with errors:" && echo "$bad"
+  return 0
+}
+
+geneval() {   # GenEval quality for the reference and the planner at the largest SDXL resolution, small subset
+  local R=$(echo $SDXL_RES | awk '{print $NF}') B=$(echo ${P23_BUDGETS:-12} | awk '{print $1}') ref=resident
+  [ "$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -1)" -lt 16000 ] && ref=sequential
+  for cfg in "sdxl $ref $R 0" "sdxl planned $R $B"; do
+    local run=$(echo $cfg | tr ' ' _)
+    job "geneval-gen-$run" slurm/05_geneval_gen.sbatch CFG="$cfg" SAMPLES=${SAMPLES:-1} NSHARDS=1 LIMIT=${LIMIT:-50} \
+      && job "geneval-eval-$run" slurm/06_geneval_eval.sbatch RUN="$run"
+    tail -n 3 "$RESULTS/geneval/$run/summary.txt" 2>/dev/null
+  done
+}
+
 case "${1:-}" in
   check) check ;;
   grid) grid "$2" ;;
-  all) check && for c in baselines planned pcie; do grid "configs/$c.txt"; done ;;
+  all) check && for c in baselines planned pcie; do grid "configs/$c.txt"; done; report ;;
+  report) report ;;
+  status) status ;;
+  geneval) geneval ;;
   profile) job "profile" slurm/04_profile.sbatch CFG="$2" ;;
-  *) sed -n '2,10p' "$0"; exit 1 ;;
+  *) sed -n '2,13p' "$0"; exit 1 ;;
 esac

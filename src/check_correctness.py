@@ -1,6 +1,7 @@
 """Step 7: correctness over the whole grid. Every run folder in $RESULTS/images (written by 03_grid with the same
 prompts and seeds) is compared with the reference of its model and resolution:
-  resident at the largest budget that produced images, else `model` offload (FLUX never fits resident).
+  resident at the largest budget that produced images, else `model` offload (FLUX never fits resident), else
+  `sequential` offload (small GPUs, where neither fits).
 Offloading only changes where weights live, so images should be bit-identical (max|diff| = 0) or differ by a few
 levels from a different kernel order. Above --tol the run is flagged.
 
@@ -43,9 +44,10 @@ def main():
                                              link=m[5] or "1.0")
     refs = {}
     for name, r in runs.items():
-        if r["link"] != "1.0" or r["mode"] not in ("resident", "model"):
+        pref = {"resident": 3, "model": 2, "sequential": 1}
+        if r["link"] != "1.0" or r["mode"] not in pref:
             continue
-        key, rank = (r["model"], r["res"]), (r["mode"] == "resident", r["budget"])
+        key, rank = (r["model"], r["res"]), (pref[r["mode"]], r["budget"])
         if key not in refs or rank > refs[key][0]:
             refs[key] = (rank, name)
     rows = []

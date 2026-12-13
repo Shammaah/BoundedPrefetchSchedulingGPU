@@ -35,3 +35,6 @@ venv/
 .DS_Store
 .idea/
 .vscode/
+
+# Per-machine settings (see profiles/)
+config.local.sh

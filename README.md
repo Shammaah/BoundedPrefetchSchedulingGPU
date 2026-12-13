@@ -27,7 +27,9 @@ Hardware target: one NVIDIA GPU with 16–24 GB VRAM and 64 GB host RAM.
 | `src/adaptive.py` | Runtime adaptation for `adaptive` mode: re-plans when the resolution changes (keeps the resident set unless moving weights pays off), and corrects block and transfer times with an EMA of CUDA-event timings to re-choose the depths. |
 | `src/run_one.py` | Runs one experiment = model, mode, resolution, VRAM budget, and appends a JSON line. Records an OOM as a result. |
 | `src/make_configs.py` | Writes the experiment grids `configs/baselines.txt` (216 runs) and `configs/planned.txt` (200 runs) and `configs/pcie.txt` (96 runs). `--gpu-gb 16` drops the 24 GB budget. |
-| `run_local.sh` | Runs the job scripts on one local GPU machine without SLURM, one after another, resuming interrupted grids. |
+| `run_local.sh` | Runs the job scripts on one local GPU machine without SLURM, one after another, resuming interrupted grids. Stages: `check`, `all`, `report`, `status`, `geneval`, `profile`. |
+| `env/setup_local.sh` | One-time setup on a local Ubuntu GPU machine: picks a profile, installs Miniforge if needed, builds the env, downloads SDXL, prepares prompts and configs, then runs the tests and preflight. |
+| `profiles/laptop-4gb.sh` | Settings for a 4 GB GPU with 16 GB RAM (SDXL only, budgets 3.5/3/2.5 GB, tiled VAE). Copied to `config.local.sh`, which `config.sh` loads last. |
 | `configs/check.txt` | Four short runs (planner, adaptive across resolutions, emulated slow link, pageable copies) used to check the new code paths before the big grids (run order step 4). |
 | `src/compare_images.py` | Correctness check: compares same-seed images with the reference run. |
 | `src/gen_geneval.py` | Generates GenEval images in its folder layout, split into shards that can resume. |
@@ -133,30 +135,48 @@ Delete or move `runs.jsonl` before a clean full rerun.
 
 ## Running on a single local GPU (no SLURM)
 
-Any Linux machine with an NVIDIA GPU (8 GB or more; 16 GB+ RAM; ~25 GB free disk) can run the SDXL experiments.
-`run_local.sh` runs the same job scripts one after another and resumes an interrupted grid.
+Tested target: Ubuntu laptop with an **NVIDIA RTX A2000 Laptop GPU (4 GB)**, 16 GB RAM, driver 580 / CUDA 13.
+Any Linux machine with one NVIDIA GPU works the same way. You need about 25 GB of free disk.
+It runs SDXL only, because FLUX needs about 33 GB of disk and 64 GB of RAM.
+`run_local.sh` runs the cluster job scripts one after another and resumes an interrupted grid.
+
+The machine's settings live in `config.local.sh`, which `config.sh` loads last and git does not track.
+For a 4 GB GPU, `env/setup_local.sh` copies it from `profiles/laptop-4gb.sh`:
+
+- SDXL only, bf16
+- resolutions 512 / 768 / 1024
+- VRAM budgets 3.5 / 3 / 2.5 GB
+- tiled VAE decode
+- 0.5 GB headroom
+- 10 GB pinned-host budget
+- 3 prompts per run
+
+On a bigger GPU, edit `P23_BUDGETS` and `SDXL_RES` in `config.local.sh`, then rerun `python src/make_configs.py`.
 
 ```bash
-# once: Miniforge (https://github.com/conda-forge/miniforge), then
-git clone https://github.com/Shammaah/HPC.git ~/HPC && cd ~/HPC
-nano config.sh       # MODELS="sdxl"; P23_DTYPE=bf16 (RTX 30xx / A-series and newer; fp16 on older GPUs);
-                     # GPU <= 8 GB: SDXL_RES="512 768 1024", P23_VAE_TILING=1, HEADROOM_GB=0.5
-source config.sh
-bash env/setup_env.sh main           # (bash env/setup_env.sh geneval only for the GenEval scores)
-bash env/download_assets.sh          # SDXL fp16 ~7 GB + prompt metadata
-conda activate p23
-python src/prepare_prompts.py --parquet $WORK/diffusiondb/metadata.parquet
-python src/make_configs.py --budgets 12 10 8 6    # budgets that fit YOUR GPU: 8 GB -> 8 6 4; 4 GB -> 4 3.5 3
-python -m unittest discover -s tests && python src/preflight.py
+# 1. once (~30-40 min: Miniforge if missing, conda env, SDXL fp16 ~7 GB, prompts, configs, tests, preflight)
+git clone https://github.com/Shammaah/HPC.git ~/HPC && cd ~/HPC      # or: cd ~/HPC && git pull
+bash env/setup_local.sh                     # WITH_GENEVAL=1 bash env/setup_local.sh  to also build the GenEval env
 
-tmux new -s p23                      # keeps running if the terminal closes (Ctrl+B then D to detach)
-bash run_local.sh check              # smoke, PCIe, inventory, 4 check runs (~30-60 min); all must say "ok"
-NPROMPTS=5 bash run_local.sh all     # then every grid; rerun the same command to resume after a stop
-python src/check_correctness.py $RESULTS/images --out $RESULTS/correctness.csv
-python src/collect.py $RESULTS/runs.jsonl --outdir $RESULTS/report
+# 2. run (inside tmux, so closing the terminal does not stop it; Ctrl+B then D detaches, tmux attach -t p23 returns)
+tmux new -s p23
+bash run_local.sh check                     # smoke, PCIe curve, inventory, 4 check runs (~20-40 min); all lines "ok"
+bash run_local.sh all                       # ~196 runs (several hours); rerun the same command to resume
+bash run_local.sh status                    # progress, from any terminal
+
+# 3. results
+bash run_local.sh report                    # -> $RESULTS/report/summary.md, CSVs and plots ($RESULTS = ~/scratch/p23/results)
+bash run_local.sh geneval                   # optional: GenEval on 50 prompts, reference vs planner (needs WITH_GENEVAL=1)
+bash run_local.sh profile "sdxl planned 1024 3"   # optional: nsys timeline + overlap (needs Nsight Systems)
 ```
 
-Logs are in `logs/local-*.log`. Results describe this machine's GPU and PCIe link (recorded in every result).
+What to expect on 4 GB:
+
+- **Most baselines fail on purpose.** `resident` and `model` offload cannot fit SDXL in 4 GB, so they are recorded as `oom`. That is a result: it shows where offload is required.
+- **The correctness reference.** It is `sequential` offload, used automatically when resident does not fit.
+- **Host RAM.** `group_leaf_stream` (non-lowcpu) may be killed by the 16 GB RAM limit. It is then recorded as an error, and the grid continues.
+- **Before reporting, check the memory-path counters.** `ring_overflow` and `pin_fallback` should be 0. They are under `phases_median` in `runs.jsonl`: `grep -o '"ring_overflow": [0-9.]*' $RESULTS/runs.jsonl | sort | uniq -c`.
+- **Logs.** They are in `logs/local-*.log`. Every result records this machine's GPU, driver and PCIe link.
 
 ## Monitoring and controlling jobs (Almesbar HPC)
 

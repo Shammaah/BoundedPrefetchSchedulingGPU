@@ -675,6 +675,10 @@ class PhasedRunner:
         t["misses"], t["prefetches"] = ex.stats["misses"], ex.stats["prefetches"]
         # pinned host memory held by our executors (text encoders + denoiser), charged to the host budget
         t["pinned_gb"] = (ex.stats["pinned_bytes"] + sum(e.stats["pinned_bytes"] for e in self.te_ex)) / GB
+        # memory-path health: loads that did not fit the GPU ring, and groups pinned without cudaHostRegister
+        exs = [ex] + list(self.te_ex)
+        t["ring_overflow"] = sum(e.stats["ring_overflow"] for e in exs)
+        t["pin_fallback"] = sum(e.stats["pin_fallback"] for e in exs)
         t["window_gb"] = ex.window / GB
         if ex.lookahead:
             t["lookahead_mean"] = sum(ex.lookahead.values()) / len(ex.lookahead)

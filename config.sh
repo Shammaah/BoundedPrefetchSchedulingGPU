@@ -38,3 +38,7 @@ export SDXL_RES=${SDXL_RES:-"768 1024 1280"}
 # Small GPUs (<= 8 GB): tiled VAE decode for every run, and a smaller planner safety reserve (GB of VRAM).
 export P23_VAE_TILING=${P23_VAE_TILING:-0}
 export HEADROOM_GB=${HEADROOM_GB:-1.0}
+export P23_BUDGETS=${P23_BUDGETS:-""}                 # VRAM budgets for make_configs.py ("" = 24 16 12 8 up to the GPU)
+
+# Per-machine overrides (not committed): e.g. cp profiles/laptop-4gb.sh config.local.sh
+if [ -f "$PROJ/config.local.sh" ]; then source "$PROJ/config.local.sh"; fi
