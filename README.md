@@ -17,7 +17,7 @@ The plan is in [docs/prefetch-offload-plan.md](docs/prefetch-offload-plan.md).
 ## Quick start
 
 ```bash
-git clone https://github.com/Shammaah/HPC.git ~/HPC && cd ~/HPC
+git clone https://github.com/Shammaah/BoundedPrefetchSchedulingGPU.git ~/BoundedPrefetchSchedulingGPU && cd ~/BoundedPrefetchSchedulingGPU
 bash setup.sh                 # once, ~30-40 min: Miniforge (if no conda), env, SDXL ~7 GB, prompts, configs, tests
 
 tmux new -s p23               # keeps running if the terminal closes (Ctrl+B then D detaches; tmux attach -t p23)
